@@ -54,15 +54,29 @@ impl Default for AjustesRecuperacion {
     }
 }
 
-/// Corpus cargado y su índice id → posición (ver `CacheChunks`).
-type CorpusCargado = (Arc<Vec<ChunkRag>>, Arc<HashMap<String, usize>>);
+/// Corpus cargado, su índice id → posición y la revisión con la que se cargó
+/// (ver `CacheChunks`).
+type CorpusCargado = (
+    Arc<Vec<ChunkRag>>,
+    Arc<HashMap<String, usize>>,
+    Option<String>,
+);
 
-/// Caché de chunks del proceso: carga el corpus una única vez y lo reutiliza
-/// entre consultas (PLAN §9, Fase 0). Los `Arc` hacen que cada consulta pague
-/// dos clonados de puntero, no 7,6 MB de copia.
+/// Caché de chunks del proceso: carga el corpus y lo reutiliza entre
+/// consultas mientras no cambie (PLAN §9, Fase 0). Los `Arc` hacen que cada
+/// consulta pague dos clonados de puntero, no 7,6 MB de copia.
+///
+/// La caché vive lo que vive el `Recuperador`, y el escritorio conserva uno
+/// por credencial durante toda la sesión: sin revisión, un documento agregado,
+/// corregido o borrado no se veía hasta reiniciar, y un chunk borrado seguía
+/// llegando por la pierna vectorial (H1, informe integral §3.3). Por eso cada
+/// consulta compara la revisión actual del corpus con la cargada y recarga si
+/// difieren (decisión IMP-01: invalidación global, no instantánea por
+/// trabajo; cada paso registra la revisión que vio).
 pub struct CacheChunks {
     chunks: Option<Arc<Vec<ChunkRag>>>,
     indice: Option<Arc<HashMap<String, usize>>>,
+    revision: Option<String>,
 }
 
 impl CacheChunks {
@@ -70,17 +84,27 @@ impl CacheChunks {
         Self {
             chunks: None,
             indice: None,
+            revision: None,
         }
     }
 
-    /// Devuelve los chunks (y su índice), cargándolos con `cargar` solo la
-    /// primera vez. La carga ocurre bajo el mutex del `Recuperador`.
+    /// Devuelve los chunks (y su índice), cargándolos con `cargar` la primera
+    /// vez y cada vez que la revisión del corpus cambió desde la última carga.
+    /// La carga ocurre bajo el mutex del `Recuperador`.
+    ///
+    /// Si la revisión no se puede calcular, se conserva lo cargado: es el
+    /// comportamiento anterior, y el cargador falla igual sobre un esquema
+    /// que no permite calcularla.
     pub fn obtener_o_cargar(
         &mut self,
         repo: &RepositorioSqlite,
         cargar: impl FnOnce(&RepositorioSqlite) -> Result<Vec<ChunkRag>, String>,
     ) -> Result<CorpusCargado, String> {
-        if self.chunks.is_none() {
+        // La revisión se toma antes de cargar: si alguien escribe en el medio,
+        // lo cargado es más nuevo que la revisión guardada y la próxima
+        // consulta recarga de más, nunca de menos.
+        let revision = repo.revision_chunks().ok();
+        if self.chunks.is_none() || revision != self.revision {
             let chunks = cargar(repo)?;
             let indice: HashMap<String, usize> = chunks
                 .iter()
@@ -89,6 +113,7 @@ impl CacheChunks {
                 .collect();
             self.chunks = Some(Arc::new(chunks));
             self.indice = Some(Arc::new(indice));
+            self.revision = revision;
         }
         let chunks = self
             .chunks
@@ -98,7 +123,7 @@ impl CacheChunks {
             .indice
             .clone()
             .ok_or_else(|| "Sin índice".to_string())?;
-        Ok((chunks, indice))
+        Ok((chunks, indice, self.revision.clone()))
     }
 }
 
@@ -177,6 +202,11 @@ pub struct Recuperacion {
     pub degradacion: Option<String>,
     /// Llamadas externas que hizo esta consulta.
     pub llamadas: LlamadasRecuperacion,
+    /// Revisión del corpus que vio esta consulta (ver
+    /// `RepositorioSqlite::revision_chunks`). `None` si no se pudo calcular.
+    /// Un trabajo la registra en cada paso: dos pasos con revisiones distintas
+    /// recuperaron sobre corpus distintos.
+    pub revision_corpus: Option<String>,
 }
 
 impl Recuperacion {
@@ -186,6 +216,7 @@ impl Recuperacion {
             fragmentos: Vec::new(),
             degradacion: Some(motivo),
             llamadas: LlamadasRecuperacion::default(),
+            revision_corpus: None,
         }
     }
 }
@@ -277,7 +308,7 @@ impl Recuperador {
         ajustes: &AjustesRecuperacion,
     ) -> Recuperacion {
         let limite = limite.clamp(1, ajustes.rerank_depth);
-        let (chunks, indice) = {
+        let (chunks, indice, revision_corpus) = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             match cache.obtener_o_cargar(repo, |r| r.cargar_chunks()) {
                 Ok(par) => par,
@@ -293,9 +324,12 @@ impl Recuperador {
             .map(|(i, _)| i)
             .collect();
         if permitidos.is_empty() {
-            return Recuperacion::cortada(
-                "el recorte seleccionado no tiene fragmentos cargados".into(),
-            );
+            return Recuperacion {
+                revision_corpus,
+                ..Recuperacion::cortada(
+                    "el recorte seleccionado no tiene fragmentos cargados".into(),
+                )
+            };
         }
         let mut degradaciones: Vec<String> = Vec::new();
 
@@ -336,6 +370,7 @@ impl Recuperador {
                 fragmentos: Vec::new(),
                 degradacion: degradaciones.first().cloned(),
                 llamadas,
+                revision_corpus,
             };
         }
 
@@ -373,6 +408,7 @@ impl Recuperador {
         Recuperacion {
             fragmentos,
             llamadas,
+            revision_corpus,
             degradacion: if degradaciones.is_empty() {
                 None
             } else {
@@ -402,7 +438,7 @@ impl Recuperador {
         colecciones: &[String],
         profundidad: usize,
     ) -> RankingDiagnostico {
-        let (chunks, indice) = {
+        let (chunks, indice, _) = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             match cache.obtener_o_cargar(repo, |r| r.cargar_chunks()) {
                 Ok(par) => par,
@@ -482,7 +518,7 @@ impl Recuperador {
         limite: usize,
     ) -> Vec<Fuente> {
         let limite = limite.min(RERANK_DEPTH);
-        let (chunks, indice) = {
+        let (chunks, indice, _) = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             match cache.obtener_o_cargar(repo, |r| r.cargar_chunks()) {
                 Ok(par) => par,
@@ -910,6 +946,31 @@ mod tests {
         let _ = cache.obtener_o_cargar(&repo, cargar);
         let _ = cache.obtener_o_cargar(&repo, cargar);
         assert_eq!(llamadas.get(), 1);
+    }
+
+    #[test]
+    fn cache_recarga_solo_cuando_cambia_la_revision_del_corpus() {
+        let path = crate::tests_comunes::corpus_sintetico();
+        let repo = RepositorioSqlite::abrir_con_denylist(path.to_str().unwrap(), vec![]).unwrap();
+        let mut cache = CacheChunks::nueva();
+        let llamadas = std::cell::Cell::new(0);
+        let cargar = |r: &RepositorioSqlite| {
+            llamadas.set(llamadas.get() + 1);
+            r.cargar_chunks()
+        };
+        let (_, _, r1) = cache.obtener_o_cargar(&repo, cargar).unwrap();
+        let (_, _, r2) = cache.obtener_o_cargar(&repo, cargar).unwrap();
+        assert_eq!(llamadas.get(), 1, "un corpus sin cambios no se recarga");
+        assert_eq!(r1, r2);
+
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DELETE FROM rag_chunks WHERE id = 'chunk-1'", [])
+            .unwrap();
+        let (chunks, _, r3) = cache.obtener_o_cargar(&repo, cargar).unwrap();
+        assert_eq!(llamadas.get(), 2, "un corpus que cambió se recarga");
+        assert_ne!(r1, r3);
+        assert!(chunks.iter().all(|c| c.id != "chunk-1"));
     }
 
     /// Embedder de prueba: devuelve el vector fijo, o falla si se lo pide.

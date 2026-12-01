@@ -1760,8 +1760,8 @@ impl Engine<'_> {
         let mut seen = HashSet::new();
         for query in &p.queries {
             // Pierna del corpus, solo si el alcance la incluye.
-            let (corpus, llamadas) = if w.alcance == Alcance::Biblioteca {
-                (Vec::new(), LlamadasRecuperacion::default())
+            let (corpus, llamadas, revision) = if w.alcance == Alcance::Biblioteca {
+                (Vec::new(), LlamadasRecuperacion::default(), None)
             } else {
                 self.retrieve_corpus(id, w, p, query, parametros)?
             };
@@ -1774,7 +1774,7 @@ impl Engine<'_> {
             };
             // Las llamadas de recuperación se informan y no se descuentan del
             // presupuesto de llamadas al modelo: este evento es su registro.
-            self.event(id,"query",json!({"query":query,"scope":w.alcance.as_str(),"retrieved":corpus.len()+bibliografico.len(),"limit":p.retrieval_limit,"pipeline":if self.rec.is_some() {"hibrida"} else {"lexica"},"calls":{"embeddings":llamadas.embeddings,"rerank":llamadas.rerank}}))?;
+            self.event(id,"query",json!({"query":query,"scope":w.alcance.as_str(),"retrieved":corpus.len()+bibliografico.len(),"limit":p.retrieval_limit,"pipeline":if self.rec.is_some() {"hibrida"} else {"lexica"},"calls":{"embeddings":llamadas.embeddings,"rerank":llamadas.rerank},"corpus_revision":revision}))?;
             // Intercalado por rango: el mejor del corpus, el mejor de la
             // biblioteca, y así sucesivamente. El dedup y el techo son los de
             // siempre.
@@ -1805,7 +1805,7 @@ impl Engine<'_> {
         p: &Plan,
         query: &str,
         parametros: &ParametrosAgente,
-    ) -> Result<(Vec<Value>, LlamadasRecuperacion), String> {
+    ) -> Result<(Vec<Value>, LlamadasRecuperacion, Option<String>), String> {
         match self.rec {
             Some(rec) => {
                 let salida = rec.recuperar_en_colecciones_con(
@@ -1831,7 +1831,7 @@ impl Engine<'_> {
                         fila
                     })
                     .collect::<Vec<_>>();
-                Ok((filas, salida.llamadas))
+                Ok((filas, salida.llamadas, salida.revision_corpus))
             }
             None => {
                 self.event(id,"retrieval_degraded",json!({"role":"recuperacion","error":"recuperación solo léxica: sin cliente de embeddings ni rerank, los documentos que no coinciden por vocabulario quedan fuera","query":query}))?;
@@ -1840,6 +1840,7 @@ impl Engine<'_> {
                 Ok((
                     self.retrieve_lexico(w, p, query)?,
                     LlamadasRecuperacion::default(),
+                    self.repo.revision_chunks().ok(),
                 ))
             }
         }
@@ -1966,6 +1967,10 @@ impl Engine<'_> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)?;
         let (mut consultas, mut embeddings, mut rerank) = (0_u64, 0_u64, 0_u64);
+        // Revisiones del corpus que vieron las búsquedas, en orden de primera
+        // aparición: más de una significa que el corpus cambió durante el job
+        // y que sus pasos recuperaron sobre corpus distintos.
+        let mut revisiones: Vec<String> = Vec::new();
         for payload in rows.into_iter().flatten() {
             let Ok(q) = serde_json::from_str::<Value>(&payload) else {
                 continue;
@@ -1973,8 +1978,15 @@ impl Engine<'_> {
             consultas += 1;
             embeddings += q["calls"]["embeddings"].as_u64().unwrap_or(0);
             rerank += q["calls"]["rerank"].as_u64().unwrap_or(0);
+            if let Some(r) = q["corpus_revision"].as_str() {
+                if !revisiones.iter().any(|x| x == r) {
+                    revisiones.push(r.to_string());
+                }
+            }
         }
-        Ok(json!({"queries":consultas,"embeddings":embeddings,"rerank":rerank}))
+        Ok(
+            json!({"queries":consultas,"embeddings":embeddings,"rerank":rerank,"corpus_revisions":revisiones}),
+        )
     }
 
     /// Degradaciones registradas durante el job: un rol que devolvió algo
