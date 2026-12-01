@@ -131,6 +131,20 @@ impl CacheChunks {
     }
 }
 
+/// Espacio de embeddings: modelo y contrato con que se calcula un vector. Dos
+/// vectores de espacios distintos no se comparan: su coseno no significa nada.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EspacioEmbedding {
+    pub modelo: String,
+    pub contrato: String,
+}
+
+impl EspacioEmbedding {
+    fn contiene(&self, chunk: &ChunkRag) -> bool {
+        chunk.embedding_model == self.modelo && chunk.embedding_contract == self.contrato
+    }
+}
+
 /// Fuente del vector de la consulta.
 ///
 /// Es un trait y no el cliente concreto para que la recuperación se pueda
@@ -138,11 +152,26 @@ impl CacheChunks {
 /// no se ejercita nunca.
 pub trait Embedder {
     fn embed(&self, texto: &str) -> Result<Vec<f32>, String>;
+
+    /// Espacio en que vive el vector de la consulta. Con `Some`, la pierna
+    /// vectorial solo compara contra chunks de ese espacio, como el chat del
+    /// escritorio (H3, informe integral §3.5); con `None` compara contra
+    /// todos, que es lo que hacía antes.
+    fn espacio(&self) -> Option<EspacioEmbedding> {
+        None
+    }
 }
 
 impl Embedder for ClienteEmbeddings {
     fn embed(&self, texto: &str) -> Result<Vec<f32>, String> {
         ClienteEmbeddings::embed(self, texto)
+    }
+
+    fn espacio(&self) -> Option<EspacioEmbedding> {
+        Some(EspacioEmbedding {
+            modelo: crate::embeddings::MODELO.to_string(),
+            contrato: crate::embeddings::CONTRATO.to_string(),
+        })
     }
 }
 
@@ -344,8 +373,17 @@ impl Recuperador {
             embeddings: 1,
             rerank: 0,
         };
+        // La pierna vectorial solo compara dentro del espacio de la consulta.
+        // Los chunks de otro espacio siguen al alcance de la léxica.
+        let (comparables, ajenos) = en_espacio(&chunks, &permitidos, self.embeddings.espacio());
+        if ajenos > 0 {
+            degradaciones.push(format!(
+                "{ajenos} fragmento(s) del recorte están en otro espacio de embeddings: \
+                 solo se recuperan por búsqueda léxica"
+            ));
+        }
         let vectorial = match self.embeddings.embed(consulta) {
-            Ok(q) => knn_en_hasta(&chunks, &permitidos, &q, ajustes.leg_k),
+            Ok(q) => knn_en_hasta(&chunks, &comparables, &q, ajustes.leg_k),
             Err(e) => {
                 degradaciones.push(format!(
                     "recuperación sin pierna semántica ({e}): solo búsqueda léxica, \
@@ -495,8 +533,9 @@ impl Recuperador {
         // necesita enteras aunque se pida una profundidad menor.
         let medida = profundidad.max(LEG_K);
         let mut degradacion = None;
+        let (comparables, _) = en_espacio(&chunks, &permitidos, self.embeddings.espacio());
         let vectorial_medida = match self.embeddings.embed(consulta) {
-            Ok(q) => knn_en_hasta(&chunks, &permitidos, &q, medida),
+            Ok(q) => knn_en_hasta(&chunks, &comparables, &q, medida),
             Err(e) => {
                 degradacion = Some(format!(
                     "diagnóstico sin pierna semántica ({e}): solo búsqueda léxica"
@@ -567,7 +606,9 @@ impl Recuperador {
         let Some(q_emb) = self.embeddings.embed(consulta).ok() else {
             return Vec::new();
         };
-        let vectorial = knn(&chunks, &q_emb);
+        let todos: Vec<usize> = (0..chunks.len()).collect();
+        let (comparables, _) = en_espacio(&chunks, &todos, self.embeddings.espacio());
+        let vectorial = knn_en_hasta(&chunks, &comparables, &q_emb, LEG_K);
         let lexical_ids = repo.buscar_fts5(consulta, LEG_K);
         let lexical: Vec<usize> = lexical_ids
             .iter()
@@ -636,6 +677,25 @@ fn fusionar_con_paginas(fusion: Vec<(usize, f64)>, paginas: usize, rrf_k: usize)
     todos.into_iter().map(|(c, _)| c).collect()
 }
 
+/// Separa los índices habilitados en los comparables con la consulta (los de
+/// su espacio) y cuenta los ajenos. Sin espacio declarado, todos comparan.
+fn en_espacio(
+    chunks: &[ChunkRag],
+    permitidos: &[usize],
+    espacio: Option<EspacioEmbedding>,
+) -> (Vec<usize>, usize) {
+    let Some(espacio) = espacio else {
+        return (permitidos.to_vec(), 0);
+    };
+    let comparables: Vec<usize> = permitidos
+        .iter()
+        .copied()
+        .filter(|&i| espacio.contiene(&chunks[i]))
+        .collect();
+    let ajenos = permitidos.len() - comparables.len();
+    (comparables, ajenos)
+}
+
 /// kNN por similitud coseno restringido a los índices habilitados.
 fn knn_en_hasta(chunks: &[ChunkRag], permitidos: &[usize], q_emb: &[f32], k: usize) -> Vec<usize> {
     let mut sim: Vec<(usize, f32)> = permitidos
@@ -651,6 +711,7 @@ fn knn_en_hasta(chunks: &[ChunkRag], permitidos: &[usize], q_emb: &[f32], k: usi
 }
 
 /// kNN por similitud coseno: índices de los LEG_K chunks más cercanos.
+#[cfg(test)]
 fn knn(chunks: &[ChunkRag], q_emb: &[f32]) -> Vec<usize> {
     let mut sim: Vec<(usize, f32)> = chunks
         .iter()
@@ -969,6 +1030,8 @@ mod tests {
             start_char: 0,
             end_char: 10,
             embedding,
+            embedding_model: "bge-m3".into(),
+            embedding_contract: "test".into(),
         }
     }
 
