@@ -41,6 +41,9 @@ pub struct AjustesRecuperacion {
     pub rrf_k: usize,
     /// Caracteres por fragmento en el rerank y en la búsqueda léxica.
     pub snippet_max: usize,
+    /// Pierna léxica de páginas con texto y sin chunks (IMP-02). Apagada por
+    /// defecto: el job que no la pide recupera exactamente como antes.
+    pub paginas_sin_chunks: bool,
 }
 
 impl Default for AjustesRecuperacion {
@@ -50,6 +53,7 @@ impl Default for AjustesRecuperacion {
             leg_k: LEG_K,
             rrf_k: RRF_K,
             snippet_max: SNIPPET_MAX,
+            paginas_sin_chunks: false,
         }
     }
 }
@@ -323,7 +327,9 @@ impl Recuperador {
             .filter(|(_, c)| colecciones.is_empty() || colecciones.contains(&c.collection_id))
             .map(|(i, _)| i)
             .collect();
-        if permitidos.is_empty() {
+        // Con la pierna de páginas, un recorte sin chunks todavía puede tener
+        // páginas con texto: no se corta acá.
+        if permitidos.is_empty() && !ajustes.paginas_sin_chunks {
             return Recuperacion {
                 revision_corpus,
                 ..Recuperacion::cortada(
@@ -360,10 +366,17 @@ impl Recuperador {
             .take(ajustes.leg_k)
             .collect();
 
-        let top: Vec<usize> = rrf_fuse_ponderada_con(&vectorial, &lexical, 1.0, 1.0, ajustes.rrf_k)
+        let fusion = rrf_fuse_ponderada_con(&vectorial, &lexical, 1.0, 1.0, ajustes.rrf_k);
+        // Pierna de páginas sin chunks (IMP-02): entra a la misma fusión RRF
+        // con su propio ranking, como las piernas de asset del chat.
+        let paginas = if ajustes.paginas_sin_chunks {
+            repo.buscar_paginas_sin_chunks(consulta, colecciones, ajustes.leg_k)
+        } else {
+            Vec::new()
+        };
+        let top: Vec<Candidato> = fusionar_con_paginas(fusion, paginas.len(), ajustes.rrf_k)
             .into_iter()
             .take(ajustes.rerank_depth)
-            .map(|(i, _)| i)
             .collect();
         if top.is_empty() {
             return Recuperacion {
@@ -376,7 +389,10 @@ impl Recuperador {
 
         let documentos: Vec<String> = top
             .iter()
-            .map(|&i| snippet(&chunks[i].text_content, ajustes.snippet_max))
+            .map(|c| match *c {
+                Candidato::Chunk(i) => snippet(&chunks[i].text_content, ajustes.snippet_max),
+                Candidato::Pagina(j) => snippet(&paginas[j].texto, ajustes.snippet_max),
+            })
             .collect();
         llamadas.rerank = 1;
         let orden = match self.rerank.rerank(consulta, &documentos, limite) {
@@ -392,17 +408,36 @@ impl Recuperador {
         let fragmentos = orden
             .into_iter()
             .take(limite)
-            .filter_map(|(local, _)| top.get(local).map(|&i| &chunks[i]))
-            .map(|c| FragmentoRecuperado {
-                chunk_id: c.id.clone(),
-                item_id: c.item_id.clone(),
-                item_titulo: c.item_titulo.clone(),
-                collection_id: c.collection_id.clone(),
-                coleccion: c.coleccion.clone(),
-                asset_id: c.asset_id.clone(),
-                texto: c.text_content.clone(),
-                start: c.start_char,
-                end: c.end_char,
+            .filter_map(|(local, _)| top.get(local))
+            .map(|candidato| match *candidato {
+                Candidato::Chunk(i) => {
+                    let c = &chunks[i];
+                    FragmentoRecuperado {
+                        chunk_id: c.id.clone(),
+                        item_id: c.item_id.clone(),
+                        item_titulo: c.item_titulo.clone(),
+                        collection_id: c.collection_id.clone(),
+                        coleccion: c.coleccion.clone(),
+                        asset_id: c.asset_id.clone(),
+                        texto: c.text_content.clone(),
+                        start: c.start_char,
+                        end: c.end_char,
+                    }
+                }
+                Candidato::Pagina(j) => {
+                    let p = &paginas[j];
+                    FragmentoRecuperado {
+                        chunk_id: format!("{PREFIJO_PAGINA}{}", p.asset_id),
+                        item_id: p.item_id.clone(),
+                        item_titulo: p.item_titulo.clone(),
+                        collection_id: p.collection_id.clone(),
+                        coleccion: p.coleccion.clone(),
+                        asset_id: p.asset_id.clone(),
+                        texto: p.texto.clone(),
+                        start: 0,
+                        end: p.texto.chars().count() as i64,
+                    }
+                }
             })
             .collect();
         Recuperacion {
@@ -570,6 +605,35 @@ impl Recuperador {
         }
         fuentes
     }
+}
+
+/// Prefijo del id de un fragmento que es una página entera sin chunks: lo
+/// distingue de un chunk en la evidencia y en el informe.
+pub const PREFIJO_PAGINA: &str = "page:";
+
+/// Candidato de la fusión: un chunk del corpus cargado o una página sin
+/// chunks de la pierna de páginas, por su posición en cada lista.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Candidato {
+    Chunk(usize),
+    Pagina(usize),
+}
+
+/// Suma la pierna de páginas a la fusión RRF de chunks. Las páginas tienen
+/// un solo ranking —el suyo—, así que su puntaje es el de esa pierna. Orden
+/// por puntaje descendente; a igual puntaje, los chunks primero y después
+/// las páginas en su orden: determinista.
+fn fusionar_con_paginas(fusion: Vec<(usize, f64)>, paginas: usize, rrf_k: usize) -> Vec<Candidato> {
+    let mut todos: Vec<(Candidato, f64)> = fusion
+        .into_iter()
+        .map(|(i, puntaje)| (Candidato::Chunk(i), puntaje))
+        .collect();
+    todos.extend(
+        (0..paginas).map(|j| (Candidato::Pagina(j), 1.0 / (rrf_k as f64 + j as f64 + 1.0))),
+    );
+    // `sort_by` es estable: los empates conservan el orden de inserción.
+    todos.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    todos.into_iter().map(|(c, _)| c).collect()
 }
 
 /// kNN por similitud coseno restringido a los índices habilitados.

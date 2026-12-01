@@ -20,6 +20,21 @@ pub struct Fuente {
     pub contenido: String,
 }
 
+/// Página con texto (OCR o transcripción) que no tiene chunks: la recupera
+/// la pierna léxica de páginas (IMP-02, ver
+/// [`RepositorioSqlite::buscar_paginas_sin_chunks`]).
+#[derive(Clone, Debug)]
+pub struct PaginaSinChunks {
+    pub asset_id: String,
+    pub item_id: String,
+    pub item_titulo: String,
+    pub collection_id: String,
+    pub coleccion: String,
+    /// Texto vigente de la página: la extracción más nueva o, si no hay, la
+    /// transcripción más nueva. Entero, como el de un chunk.
+    pub texto: String,
+}
+
 /// Fragmento de texto con su embedding, para la búsqueda semántica.
 pub struct ChunkRag {
     pub id: String,
@@ -207,6 +222,138 @@ ORDER BY rc.id"
             }
         }
         Ok(format!("{n}:{hash:016x}"))
+    }
+
+    /// Páginas con texto y **sin chunks** que coinciden con la consulta, de
+    /// mejor a peor (IMP-02).
+    ///
+    /// Reproduce la regla del chat del escritorio (`rag/retrieval.rs`, piernas
+    /// de asset filtradas a páginas sin chunks): una página con chunks nunca
+    /// entra por acá —ya la cubren las piernas de chunks— y una sin chunks no
+    /// se pierde. Los ítems candidatos salen de `fts_items`; cada página se
+    /// puntúa por cuántos términos distintos de la consulta contiene.
+    ///
+    /// `colecciones` vacío significa sin filtro; la denylist vale siempre. Sin
+    /// `fts_items` o sin tablas de texto devuelve vacío: la recuperación sigue
+    /// con las piernas de chunks.
+    pub fn buscar_paginas_sin_chunks(
+        &self,
+        consulta: &str,
+        colecciones: &[String],
+        limite: usize,
+    ) -> Vec<PaginaSinChunks> {
+        let q = fts5_query(consulta);
+        let terminos: Vec<String> = tokens_consulta(consulta)
+            .iter()
+            .map(|t| plegar(t))
+            .collect();
+        if q.is_empty() || limite == 0 {
+            return Vec::new();
+        }
+        let existe = |tabla: &str| -> bool {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                    params![tabla],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+        };
+        if !existe("fts_items") || !existe("assets") {
+            return Vec::new();
+        }
+        let fuentes: Vec<String> = ["extractions", "transcriptions"]
+            .into_iter()
+            .filter(|t| existe(t))
+            .map(|tabla| {
+                format!(
+                    "(SELECT x.text_content FROM {tabla} x WHERE x.asset_id = a.id \
+                     AND LENGTH(TRIM(COALESCE(x.text_content, ''))) > 0 \
+                     ORDER BY x.created_at DESC, x.id DESC LIMIT 1)"
+                )
+            })
+            .collect();
+        if fuentes.is_empty() {
+            return Vec::new();
+        }
+        let texto = format!("COALESCE({}, '')", fuentes.join(", "));
+
+        // Ítems candidatos, de mejor a peor por BM25. Ancho, como la pierna
+        // léxica de chunks: el filtro por colección viene después.
+        let items: Vec<String> = {
+            let Ok(mut stmt) = self.conn.prepare(
+                "SELECT item_id FROM fts_items WHERE fts_items MATCH ?1 \
+                 ORDER BY bm25(fts_items) LIMIT ?2",
+            ) else {
+                return Vec::new();
+            };
+            let tope = i64::try_from(limite.saturating_mul(8)).unwrap_or(i64::MAX);
+            let Ok(filas) = stmt.query_map(params![q, tope], |r| r.get::<_, String>(0)) else {
+                return Vec::new();
+            };
+            let mut vistos = std::collections::HashSet::new();
+            filas
+                .filter_map(|r| r.ok())
+                .filter(|id| vistos.insert(id.clone()))
+                .collect()
+        };
+
+        // ?1 es el ítem; los `?` de la denylist toman ?2..?N+1.
+        let (clausula, nombres) = self.clausula_no_excluidas();
+        let sql = format!(
+            "\
+SELECT a.id, a.item_id, COALESCE(i.title, ''), i.collection_id, COALESCE(c.name, ''), {texto} \
+FROM assets a \
+JOIN items i ON i.id = a.item_id \
+JOIN collections c ON c.id = i.collection_id \
+WHERE a.item_id = ?1 \
+  AND NOT EXISTS (SELECT 1 FROM rag_chunks rc WHERE rc.asset_id = a.id) \
+  AND {clausula} \
+ORDER BY a.sort_index, a.id"
+        );
+        let Ok(mut stmt) = self.conn.prepare(&sql) else {
+            return Vec::new();
+        };
+
+        // (aciertos, posición del ítem, posición en el ítem, página)
+        let mut puntuadas: Vec<(usize, usize, usize, PaginaSinChunks)> = Vec::new();
+        for (pos_item, item) in items.iter().enumerate() {
+            let mut valores: Vec<&dyn ToSql> = vec![item];
+            valores.extend(nombres.iter().map(|n| n as &dyn ToSql));
+            let Ok(filas) = stmt.query_map(params_from_iter(valores), |r| {
+                Ok(PaginaSinChunks {
+                    asset_id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    item_titulo: r.get(2)?,
+                    collection_id: r.get(3)?,
+                    coleccion: r.get(4)?,
+                    texto: r.get(5)?,
+                })
+            }) else {
+                continue;
+            };
+            for (pos_pagina, pagina) in filas.filter_map(|r| r.ok()).enumerate() {
+                if pagina.texto.trim().is_empty()
+                    || !(colecciones.is_empty() || colecciones.contains(&pagina.collection_id))
+                {
+                    continue;
+                }
+                let plegado = plegar(&pagina.texto);
+                let aciertos = terminos
+                    .iter()
+                    .filter(|t| plegado.contains(t.as_str()))
+                    .count();
+                if aciertos > 0 {
+                    puntuadas.push((aciertos, pos_item, pos_pagina, pagina));
+                }
+            }
+        }
+        puntuadas.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        puntuadas
+            .into_iter()
+            .take(limite)
+            .map(|(_, _, _, p)| p)
+            .collect()
     }
 
     /// Busca identificadores de chunks por texto con FTS5 (BM25), excluyendo
@@ -468,15 +615,42 @@ ORDER BY items DESC"
 /// Las palabras vacías se descartan antes del tope: si ocupan lugar, en una
 /// pregunta larga los términos que discriminan quedan afuera.
 pub fn fts5_query(texto: &str) -> String {
+    tokens_consulta(texto)
+        .iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Términos de una consulta, en minúsculas, sin repetir ni palabras vacías:
+/// los mismos que entran a [`fts5_query`].
+fn tokens_consulta(texto: &str) -> Vec<String> {
     let texto = texto.to_lowercase();
     let mut vistos = std::collections::HashSet::new();
-    let tokens: Vec<String> = texto
+    texto
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| es_token_valido(t) && !PALABRAS_VACIAS.contains(t) && vistos.insert(*t))
         .take(MAX_TOKENS_FTS)
-        .map(|t| format!("\"{}\"", t.replace('"', "")))
-        .collect();
-    tokens.join(" OR ")
+        .map(str::to_string)
+        .collect()
+}
+
+/// Minúsculas sin tildes ni diéresis, como el tokenizador `remove_diacritics`
+/// de `fts_items`: así «frigorífico» y «frigorifico» cuentan igual.
+fn plegar(texto: &str) -> String {
+    texto
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            otro => otro,
+        })
+        .collect()
 }
 
 /// Tope de términos de una consulta FTS5.

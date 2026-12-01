@@ -5346,3 +5346,91 @@ fn un_trabajo_nuevo_ve_el_corpus_actual_y_declara_su_revision() {
         "the second job did not see the new chunk: {evidencia}"
     );
 }
+
+/// IMP-02 end to end: a job created with `paginas_sin_chunks` retrieves a page
+/// that has OCR text but no chunks, keeps it inside the job scope, marks it as
+/// a page, and the researcher can open its source. Without the parameter the
+/// same job never sees it.
+#[test]
+fn con_paginas_sin_chunks_el_trabajo_recupera_la_pagina_sin_procesar() {
+    let preparar = || {
+        let path = common::crear_corpus_sintetico();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE extractions (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, \
+               text_content TEXT NOT NULL, method TEXT NOT NULL, confidence REAL, \
+               created_at INTEGER NOT NULL);
+             CREATE VIRTUAL TABLE fts_items USING fts5(item_id UNINDEXED, title, metadata, \
+               extracted_text, tokenize='unicode61 remove_diacritics 1');
+             INSERT INTO assets (id, item_id, path, type, created_at, sort_index) \
+               VALUES ('asset-3', 'item-3', 'escaneos/sin-fecha.jpg', 'image', 1, 0);
+             INSERT INTO extractions (id, asset_id, text_content, method, created_at) \
+               VALUES ('ext-3', 'asset-3', 'Acta: la huelga siguió en el frigorífico.', 'ocr', 1);
+             INSERT INTO fts_items (item_id, title, metadata, extracted_text) \
+               VALUES ('item-3', 'sin fecha', '', 'Acta: la huelga siguió en el frigorífico.');",
+        )
+        .unwrap();
+        path
+    };
+    let m = Model {
+        calls: Cell::new(0),
+        invent: false,
+        block: false,
+        questions: 4,
+        quote_falsa: false,
+        sin_pasajes: false,
+        replan_identico: false,
+    };
+    let rec = entropia_agent::recuperacion::Recuperador::con_clientes(
+        Box::new(EmbedFijo),
+        Box::new(RerankIdentidad),
+    );
+    let correr_trabajo = |parametros: Value| {
+        let path = preparar();
+        let repo = RepositorioSqlite::abrir(path.to_str().unwrap()).unwrap();
+        let db = EstadoDb::abrir_en_memoria().unwrap();
+        let dir = path.with_extension("paginas-artifacts");
+        let s = procesar(&db,&repo,&m,Some(&rec),&dir,json!({"op":"create","question":"¿Hubo huelga?","project":"p","collection_ids":["c-conflicto"],"max_llm_calls":30,"max_cost":1.0,"parameters":parametros})).unwrap();
+        let id = s["job"]["id"].as_str().unwrap().to_owned();
+        let out = correr_con(&db, &repo, &m, Some(&rec), &dir, &id);
+        let fuente = procesar(
+            &db,
+            &repo,
+            &m,
+            Some(&rec),
+            &dir,
+            json!({"op":"source","job_id":id,"item_id":"item-3"}),
+        );
+        (out, fuente)
+    };
+
+    let (sin, _) = correr_trabajo(Value::Null);
+    let evidencia = artefacto(&sin, "archive")["evidence"].clone();
+    assert!(
+        evidencia
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["item_id"] != "item-3"),
+        "without the parameter the page stays out: {evidencia}"
+    );
+
+    let (con, fuente) = correr_trabajo(json!({"paginas_sin_chunks": true}));
+    let evidencia = artefacto(&con, "archive")["evidence"].clone();
+    let pagina = evidencia
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "page:asset-3")
+        .unwrap_or_else(|| panic!("the page did not reach the archive: {evidencia}"))
+        .clone();
+    assert_eq!(pagina["retrieval_unit"], "page");
+    assert_eq!(pagina["item_id"], "item-3");
+    assert_eq!(pagina["collection_id"], "c-conflicto");
+    assert_eq!(pagina["text"], "Acta: la huelga siguió en el frigorífico.");
+    for f in evidencia.as_array().unwrap() {
+        assert_eq!(f["collection_id"], "c-conflicto", "{f}");
+    }
+    let fuente = fuente.expect("the page's source must open");
+    assert_eq!(fuente["sources"][0]["path"], "escaneos/sin-fecha.jpg");
+}
