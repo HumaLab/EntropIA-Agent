@@ -307,6 +307,7 @@ impl<'a> RedactorPaper<'a> {
                 span_end: fin,
                 texto_fuente: texto_ev,
                 relacion: "supports".into(),
+                fecha: None,
             });
         }
         Ok((evidencias, sin_texto))
@@ -346,6 +347,7 @@ impl<'a> RedactorPaper<'a> {
                 span_end: fin,
                 texto_fuente: informe.texto.clone(),
                 relacion: "supports".into(),
+                fecha: None,
             });
         }
         Ok(evidencias)
@@ -493,6 +495,7 @@ mod tests {
             span_end: fin,
             texto_fuente: texto.into(),
             relacion: "supports".into(),
+            fecha: None,
         }
     }
 

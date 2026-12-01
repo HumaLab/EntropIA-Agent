@@ -298,6 +298,7 @@ impl Agente {
                         span_end: cita.chars().count() as i64,
                         texto_fuente: cita.clone(),
                         relacion: "supports".into(),
+                        fecha: None,
                     })
                     .collect();
                 match verificador.verificar(
