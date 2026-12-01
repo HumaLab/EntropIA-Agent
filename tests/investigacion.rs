@@ -5264,3 +5264,85 @@ fn un_rerank_depth_congelado_acota_el_techo_del_plan_y_lo_recuperado() {
         );
     }
 }
+
+/// E1 (informe integral §7.2): with one retriever kept for the whole session,
+/// as the desktop does, a job created after the corpus changed retrieves from
+/// the current corpus, and every job declares the corpus revision its
+/// searches saw.
+#[test]
+fn un_trabajo_nuevo_ve_el_corpus_actual_y_declara_su_revision() {
+    let path = common::crear_corpus_sintetico();
+    let db = EstadoDb::abrir_en_memoria().unwrap();
+    let dir = path.with_extension("frescura-artifacts");
+    let m = Model {
+        calls: Cell::new(0),
+        invent: false,
+        block: false,
+        questions: 4,
+        quote_falsa: false,
+        sin_pasajes: false,
+        replan_identico: false,
+    };
+    let rec = entropia_agent::recuperacion::Recuperador::con_clientes(
+        Box::new(EmbedFijo),
+        Box::new(RerankIdentidad),
+    );
+    let correr_trabajo = || {
+        // One connection per request, like the desktop.
+        let repo = RepositorioSqlite::abrir(path.to_str().unwrap()).unwrap();
+        let s = procesar(&db,&repo,&m,Some(&rec),&dir,json!({"op":"create","question":"¿Hubo huelga?","project":"p","collection_ids":["c-conflicto"],"max_llm_calls":30,"max_cost":1.0})).unwrap();
+        let id = s["job"]["id"].as_str().unwrap().to_owned();
+        correr_con(&db, &repo, &m, Some(&rec), &dir, &id)
+    };
+
+    let primero = correr_trabajo();
+    let revisiones_1 = artefacto(&primero, "report")["retrieval_calls"]["corpus_revisions"].clone();
+    assert_eq!(
+        revisiones_1.as_array().map(Vec::len),
+        Some(1),
+        "{revisiones_1}"
+    );
+    for q in eventos(&primero, "query") {
+        assert_eq!(q["payload"]["corpus_revision"], revisiones_1[0], "{q}");
+    }
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let emb: Vec<u8> = vec![0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00];
+    conn.execute(
+        "INSERT INTO rag_chunks (id, asset_id, item_id, source_kind, source_id, \
+         chunk_ordinal, text_content, start_char, end_char, source_text_hash, \
+         chunking_contract, embedding, embedding_model, embedding_contract, dimensions) \
+         VALUES ('chunk-aaa-nuevo', 'chunk-aaa-nuevo', 'item-3', 'transcription', 'src', 0, \
+                 'huelga general declarada por el sindicato', 0, 100, 'hash', 'test', ?1, \
+                 'bge-m3', 'test', 1024)",
+        rusqlite::params![emb],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO rag_chunks_fts (chunk_id, text_content) \
+         VALUES ('chunk-aaa-nuevo', 'huelga general declarada por el sindicato')",
+        [],
+    )
+    .unwrap();
+
+    let segundo = correr_trabajo();
+    let revisiones_2 = artefacto(&segundo, "report")["retrieval_calls"]["corpus_revisions"].clone();
+    assert_eq!(
+        revisiones_2.as_array().map(Vec::len),
+        Some(1),
+        "{revisiones_2}"
+    );
+    assert_ne!(
+        revisiones_1[0], revisiones_2[0],
+        "the corpus changed between jobs"
+    );
+    let evidencia = artefacto(&segundo, "archive")["evidence"].clone();
+    assert!(
+        evidencia
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "chunk-aaa-nuevo"),
+        "the second job did not see the new chunk: {evidencia}"
+    );
+}

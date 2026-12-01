@@ -158,6 +158,57 @@ ORDER BY rc.id"
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// Revisión del universo que carga [`RepositorioSqlite::cargar_chunks`]:
+    /// un hash de todo lo que ese cargador lee de cada chunk, salvo los bytes
+    /// del embedding, más el `rowid` de la fila.
+    ///
+    /// Cambia cuando se agrega, borra, corrige o reindexa un chunk, o cuando
+    /// su ítem cambia de título o de colección. El embedding entra por su
+    /// modelo, su contrato, su longitud y el `rowid`: el escritorio nunca
+    /// actualiza un chunk en el lugar sino que lo borra y lo vuelve a insertar,
+    /// así que una regeneración le da una fila nueva. Leer los vectores
+    /// costaría lo mismo que recargarlos, que es lo que la caché evita.
+    pub fn revision_chunks(&self) -> Result<String, String> {
+        let (clausula, nombres) = self.clausula_no_excluidas();
+        let sql = format!(
+            "\
+SELECT rc.rowid, rc.id, rc.text_content, length(rc.embedding), rc.embedding_model, \
+       rc.embedding_contract, COALESCE(i.title, ''), COALESCE(c.name, ''), rc.item_id, \
+       COALESCE(i.collection_id, ''), rc.asset_id, rc.start_char, rc.end_char \
+FROM rag_chunks rc \
+LEFT JOIN items i ON i.id = rc.item_id \
+LEFT JOIN collections c ON c.id = i.collection_id \
+WHERE {clausula} \
+ORDER BY rc.id"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let parametros: Vec<&dyn ToSql> = nombres.iter().map(|n| n as &dyn ToSql).collect();
+        let mut filas = stmt
+            .query(params_from_iter(parametros))
+            .map_err(|e| e.to_string())?;
+        let mut hash = fnv1a_inicio();
+        let mut n: u64 = 0;
+        while let Some(fila) = filas.next().map_err(|e| e.to_string())? {
+            n += 1;
+            for col in 0..13 {
+                let valor = fila.get_ref(col).map_err(|e| e.to_string())?;
+                let bytes: Vec<u8> = match valor {
+                    rusqlite::types::ValueRef::Null => b"\x00null".to_vec(),
+                    rusqlite::types::ValueRef::Integer(i) => i.to_le_bytes().to_vec(),
+                    rusqlite::types::ValueRef::Real(r) => r.to_le_bytes().to_vec(),
+                    rusqlite::types::ValueRef::Text(t) | rusqlite::types::ValueRef::Blob(t) => {
+                        t.to_vec()
+                    }
+                };
+                // Longitud antes del valor: sin ella, "ab"+"c" y "a"+"bc"
+                // darían el mismo hash.
+                hash = fnv1a_actualizar(hash, &(bytes.len() as u64).to_le_bytes());
+                hash = fnv1a_actualizar(hash, &bytes);
+            }
+        }
+        Ok(format!("{n}:{hash:016x}"))
+    }
+
     /// Busca identificadores de chunks por texto con FTS5 (BM25), excluyendo
     /// las colecciones de la denylist.
     pub fn buscar_fts5(&self, consulta: &str, limite: usize) -> Vec<String> {
