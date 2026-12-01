@@ -5,12 +5,41 @@
 //! bibliografía de Zotero (reportándolo). Los items de Zotero son fuentes de
 //! **clase 3** (provenance, §3).
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::Value;
 
 /// URL por defecto de la API local de Zotero (solo lectura).
 pub const ZOTERO_API_DEFAULT: &str = "http://127.0.0.1:23119/api/users/0/items";
+
+/// Cliente HTTP compartido con keep-alive: reutiliza la misma conexión TCP
+/// entre consultas consecutivas en vez de construir un cliente por llamado.
+static CLIENTE: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+
+/// Devuelve el cliente compartido, construyéndolo una sola vez.
+///
+/// Un fallo de construcción no queda cacheado: el próximo llamado reintenta
+/// construirlo (solo `get()`, `build()?` y `get_or_init`, sin APIs inestables).
+fn obtener_o_construir<T, E>(
+    celda: &OnceLock<T>,
+    construir: impl FnOnce() -> Result<T, E>,
+) -> Result<&T, E> {
+    if let Some(valor) = celda.get() {
+        return Ok(valor);
+    }
+    let construido = construir()?;
+    Ok(celda.get_or_init(|| construido))
+}
+
+fn cliente() -> Result<&'static reqwest::blocking::Client, String> {
+    obtener_o_construir(&CLIENTE, || {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|e| format!("Zotero: no se pudo crear el cliente: {e}"))
+    })
+}
 
 /// Un item de la biblioteca de Zotero.
 #[derive(Debug, Clone)]
@@ -28,10 +57,7 @@ pub struct ItemZotero {
 /// Degradación elegante: si Zotero no responde (no está abierto), devuelve un
 /// error que describe el estado y permite seguir sin la bibliografía.
 pub fn consultar(api_url: &str, query: &str) -> Result<Vec<ItemZotero>, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| format!("Zotero: no se pudo crear el cliente: {e}"))?;
+    let client = cliente()?;
     let url = format!("{api_url}?q={}", urlencode(query));
     let response = client.get(&url).send().map_err(|e| {
         format!(
@@ -143,6 +169,122 @@ mod tests {
         assert!(
             err.contains("Zotero no está abierto"),
             "el error debe describir la degradación: {err}"
+        );
+    }
+
+    fn servidor_local(
+        respuesta: &'static str,
+        peticiones: usize,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let aceptadas = Arc::new(AtomicUsize::new(0));
+        let aceptadas_srv = Arc::clone(&aceptadas);
+        let handle = std::thread::spawn(move || {
+            let mut servidas = 0;
+            while servidas < peticiones {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                aceptadas_srv.fetch_add(1, Ordering::SeqCst);
+                s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                while servidas < peticiones {
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    if req.is_empty() {
+                        break;
+                    }
+                    if s.write_all(respuesta.as_bytes()).is_err() || s.flush().is_err() {
+                        break;
+                    }
+                    servidas += 1;
+                }
+            }
+        });
+        (format!("http://{addr}/api/users/0/items"), aceptadas, handle)
+    }
+
+    #[test]
+    fn llamadas_consecutivas_reutilizan_una_sola_conexion_keep_alive() {
+        use std::sync::atomic::Ordering;
+
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: keep-alive\r\n\r\n[]";
+        let (base, aceptadas, srv) = servidor_local(resp, 2);
+        consultar(&base, "huelga").unwrap();
+        consultar(&base, "paro").unwrap();
+        srv.join().unwrap();
+        assert_eq!(
+            aceptadas.load(Ordering::SeqCst),
+            1,
+            "dos consultas consecutivas deben reutilizar una sola conexión keep-alive"
+        );
+    }
+
+    #[test]
+    fn inicializacion_fallible_reintenta_sin_cachear_el_error() {
+        let celda: OnceLock<String> = OnceLock::new();
+        let mut intentos = 0;
+        let r1 = obtener_o_construir(&celda, || {
+            intentos += 1;
+            Err::<String, _>("boom".to_string())
+        });
+        assert!(r1.is_err());
+        assert!(celda.get().is_none(), "un build fallido no debe cachearse");
+
+        let r2 = obtener_o_construir(&celda, || {
+            intentos += 1;
+            Ok::<_, String>("cliente".to_string())
+        })
+        .unwrap();
+        let puntero = r2 as *const String;
+
+        let r3 = obtener_o_construir(&celda, || {
+            intentos += 1;
+            Ok::<_, String>("otro".to_string())
+        })
+        .unwrap();
+        assert_eq!(r3 as *const String, puntero);
+        assert_eq!(intentos, 2, "tras el primer Ok reutiliza sin reconstruir");
+    }
+
+    #[test]
+    fn error_http_conserva_el_prefijo_de_estado() {
+        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror";
+        let (base, _, srv) = servidor_local(resp, 1);
+        let err = consultar(&base, "huelga").unwrap_err();
+        srv.join().unwrap();
+        assert!(
+            err.starts_with("Zotero devolvió el estado"),
+            "prefijo exacto de estado: {err}"
+        );
+    }
+
+    #[test]
+    fn json_invalido_en_consulta_conserva_el_prefijo() {
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nno es json";
+        let (base, _, srv) = servidor_local(resp, 1);
+        let err = consultar(&base, "huelga").unwrap_err();
+        srv.join().unwrap();
+        assert!(
+            err.starts_with("Zotero: JSON inválido"),
+            "prefijo exacto de JSON: {err}"
         );
     }
 }
