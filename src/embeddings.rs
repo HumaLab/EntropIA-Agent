@@ -9,7 +9,14 @@ use serde::{Deserialize, Serialize};
 use crate::vector;
 
 const ENDPOINT: &str = "https://openrouter.ai/api/v1/embeddings";
-const MODELO: &str = "baai/bge-m3";
+/// Modelo de la consulta. Es el modelo canónico del escritorio
+/// (`nlp/embeddings.rs`, `CANONICAL_EMBEDDING_MODEL`).
+pub const MODELO: &str = "baai/bge-m3";
+/// Contrato del espacio canónico del escritorio
+/// (`CANONICAL_EMBEDDING_CONTRACT_V1`): Pro local y Lite remoto escriben sus
+/// chunks en este mismo espacio. El escritorio fija con un test que los dos
+/// valores coinciden.
+pub const CONTRATO: &str = "bge-m3-6000-char-weighted-mean-l2-v1";
 
 /// Cliente de embeddings vía OpenRouter.
 pub struct ClienteEmbeddings {

@@ -53,6 +53,10 @@ pub struct ChunkRag {
     pub start_char: i64,
     pub end_char: i64,
     pub embedding: Vec<f32>,
+    /// Espacio del vector: modelo y contrato con que se calculó. Solo un
+    /// vector del espacio de la consulta se puede comparar con ella.
+    pub embedding_model: String,
+    pub embedding_contract: String,
 }
 
 /// Información de cobertura de una colección.
@@ -144,7 +148,7 @@ impl RepositorioSqlite {
             "\
 SELECT rc.id, rc.text_content, rc.embedding, i.title, COALESCE(c.name, ''), \
        rc.item_id, COALESCE(i.collection_id, ''), rc.asset_id, \
-       rc.start_char, rc.end_char \
+       rc.start_char, rc.end_char, rc.embedding_model, rc.embedding_contract \
 FROM rag_chunks rc \
 LEFT JOIN items i ON i.id = rc.item_id \
 LEFT JOIN collections c ON c.id = i.collection_id \
@@ -167,6 +171,8 @@ ORDER BY rc.id"
                     asset_id: row.get(7)?,
                     start_char: row.get(8)?,
                     end_char: row.get(9)?,
+                    embedding_model: row.get(10)?,
+                    embedding_contract: row.get(11)?,
                 })
             })
             .map_err(|e| e.to_string())?;
