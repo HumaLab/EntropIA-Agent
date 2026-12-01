@@ -63,7 +63,7 @@ pub mod rangos {
 
 /// Nombres de los campos, en el orden del contrato JSON. Es la lista que
 /// viaja en el error de un campo desconocido.
-pub const CAMPOS: [&str; 13] = [
+pub const CAMPOS: [&str; 14] = [
     "max_tokens_salida",
     "temperatura",
     "timeout_s",
@@ -77,6 +77,7 @@ pub const CAMPOS: [&str; 13] = [
     "rrf_k",
     "snippet_max",
     "max_consultas",
+    "paginas_sin_chunks",
 ];
 
 /// Parámetros del agente, congelados en el job al crearlo.
@@ -115,6 +116,21 @@ pub struct ParametrosAgente {
     pub snippet_max: usize,
     /// Tope de consultas del plan, por identificador de modalidad.
     pub max_consultas: BTreeMap<String, usize>,
+    /// Pierna léxica de páginas con texto y sin chunks (IMP-02). Apagada por
+    /// defecto. Un `null` vale el default: el formulario del escritorio manda
+    /// `null` por todo campo que no sabe leer como número, y un parámetro
+    /// nuevo no puede romper el guardado de una solapa que todavía no lo
+    /// muestra.
+    #[serde(deserialize_with = "bool_o_nulo")]
+    pub paginas_sin_chunks: bool,
+}
+
+/// `true`/`false`, o `null` como `false` (ver `paginas_sin_chunks`).
+fn bool_o_nulo<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
 }
 
 impl Default for ParametrosAgente {
@@ -136,6 +152,7 @@ impl Default for ParametrosAgente {
                 .into_iter()
                 .map(|(id, tope)| (id.to_string(), tope))
                 .collect(),
+            paginas_sin_chunks: false,
         }
     }
 }
@@ -273,6 +290,7 @@ impl ParametrosAgente {
             leg_k: self.leg_k,
             rrf_k: self.rrf_k,
             snippet_max: self.snippet_max,
+            paginas_sin_chunks: self.paginas_sin_chunks,
         }
     }
 }

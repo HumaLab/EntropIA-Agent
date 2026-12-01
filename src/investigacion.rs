@@ -1826,7 +1826,7 @@ impl Engine<'_> {
                     .fragmentos
                     .into_iter()
                     .map(|f| {
-                        let mut fila = json!({"id":f.chunk_id,"item_id":f.item_id,"title":f.item_titulo,"text":f.texto,"asset_id":f.asset_id,"start":f.start,"end":f.end,"collection_id":f.collection_id,"provenance":"entropia_chunk"});
+                        let mut fila = json!({"id":f.chunk_id,"item_id":f.item_id,"title":f.item_titulo,"text":f.texto,"asset_id":f.asset_id,"start":f.start,"end":f.end,"collection_id":f.collection_id,"provenance":"entropia_chunk","retrieval_unit":if f.chunk_id.starts_with(crate::recuperacion::PREFIJO_PAGINA) {"page"} else {"chunk"}});
                         fila["document_date"] = fecha_documento(&f.item_titulo, &f.coleccion);
                         fila
                     })

@@ -102,7 +102,7 @@ fn un_perfil_desconocido_en_max_consultas_se_rechaza() {
 fn un_campo_desconocido_se_rechaza_nombrando_los_validos() {
     assert_eq!(
         error_de(json!({"temperaturaa": 0.5})),
-        "Parámetros del agente: campo desconocido «temperaturaa». Campos válidos: max_tokens_salida, temperatura, timeout_s, esperas_reintento_s, lotes_archivo_bytes, fragmento_archivo_bytes, ventana_cita, preguntas_minimas, rerank_depth, leg_k, rrf_k, snippet_max, max_consultas"
+        "Parámetros del agente: campo desconocido «temperaturaa». Campos válidos: max_tokens_salida, temperatura, timeout_s, esperas_reintento_s, lotes_archivo_bytes, fragmento_archivo_bytes, ventana_cita, preguntas_minimas, rerank_depth, leg_k, rrf_k, snippet_max, max_consultas, paginas_sin_chunks"
     );
 }
 
@@ -132,4 +132,16 @@ fn sin_parameters_rigen_los_defaults() {
         ParametrosAgente::desde_valor(&json!({})).unwrap(),
         ParametrosAgente::default()
     );
+}
+
+#[test]
+fn paginas_sin_chunks_acepta_un_booleano_y_un_nulo_vale_el_default() {
+    let activado = ParametrosAgente::desde_valor(&json!({"paginas_sin_chunks": true})).unwrap();
+    assert!(activado.paginas_sin_chunks);
+    assert!(activado.recuperacion().paginas_sin_chunks);
+    // The desktop form sends null for every field it cannot read as a number.
+    let nulo = ParametrosAgente::desde_valor(&json!({"paginas_sin_chunks": null})).unwrap();
+    assert!(!nulo.paginas_sin_chunks);
+    assert!(!ParametrosAgente::default().paginas_sin_chunks);
+    assert!(ParametrosAgente::desde_valor(&json!({"paginas_sin_chunks": 1})).is_err());
 }
