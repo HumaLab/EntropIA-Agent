@@ -81,6 +81,9 @@ pub struct CacheChunks {
     chunks: Option<Arc<Vec<ChunkRag>>>,
     indice: Option<Arc<HashMap<String, usize>>>,
     revision: Option<String>,
+    /// Última (conexión, `data_version`) verificada con `revision_chunks()`:
+    /// el atajo solo vale para esa misma conexión sin escrituras en medio.
+    ultima_verificacion: Option<(u64, i64)>,
 }
 
 impl CacheChunks {
@@ -89,6 +92,7 @@ impl CacheChunks {
             chunks: None,
             indice: None,
             revision: None,
+            ultima_verificacion: None,
         }
     }
 
@@ -104,6 +108,30 @@ impl CacheChunks {
         repo: &RepositorioSqlite,
         cargar: impl FnOnce(&RepositorioSqlite) -> Result<Vec<ChunkRag>, String>,
     ) -> Result<CorpusCargado, String> {
+        // Versión barata antes del hash: si la conexión es la verificada y
+        // nada escribió en el medio, la revisión no pudo cambiar y el hash
+        // (23 ms) se omite.
+        let conexion = repo.id_conexion();
+        let version_actual = repo.data_version().ok();
+        let atajo = match (
+            &self.chunks,
+            &self.indice,
+            &self.revision,
+            version_actual,
+            self.ultima_verificacion,
+        ) {
+            (Some(_), Some(_), Some(_), Some(dv), Some((c, v))) => c == conexion && v == dv,
+            _ => false,
+        };
+        if atajo {
+            let chunks = self.chunks.clone().ok_or_else(|| "Sin chunks".to_string())?;
+            let indice = self.indice.clone().ok_or_else(|| "Sin índice".to_string())?;
+            return Ok((chunks, indice, self.revision.clone()));
+        }
+        // Camino lento, a prueba de fallos: sin verificación vigente hasta
+        // que el hash confirme lo cargado. Si `cargar` falla, no queda nada
+        // rancio y la próxima llamada vuelve a verificar.
+        self.ultima_verificacion = None;
         // La revisión se toma antes de cargar: si alguien escribe en el medio,
         // lo cargado es más nuevo que la revisión guardada y la próxima
         // consulta recarga de más, nunca de menos.
@@ -119,6 +147,12 @@ impl CacheChunks {
             self.indice = Some(Arc::new(indice));
             self.revision = revision;
         }
+        // Siempre con la versión previa al hash: una escritura durante el
+        // hash deja `data_version` distinta y fuerza otra verificación.
+        self.ultima_verificacion = match (version_actual, self.revision.as_ref()) {
+            (Some(dv), Some(_)) => Some((conexion, dv)),
+            _ => None,
+        };
         let chunks = self
             .chunks
             .clone()
@@ -1326,10 +1360,189 @@ mod tests {
         assert_eq!(d.llamadas.embeddings, 1);
     }
 
+    /// Atajo de `data_version`: sin cambios en el corpus, la 2.ª consulta
+    /// sobre la misma conexión no recalcula `revision_chunks()`.
+    #[test]
+    fn cache_omite_la_revision_en_la_segunda_consulta_sin_cambios() {
+        let repo = repo_completo();
+        let mut cache = CacheChunks::nueva();
+        cache.obtener_o_cargar(&repo, |r| r.cargar_chunks()).unwrap();
+        cache.obtener_o_cargar(&repo, |r| r.cargar_chunks()).unwrap();
+        assert_eq!(repo.revisiones_calculadas(), 1);
+    }
+
+    /// Escritura extranjera entre dos consultas de la misma conexión: la
+    /// caché la ve, recalcula y trae lo nuevo (inserción, edición por
+    /// borrado + inserción como hace el escritorio, y borrado).
+    #[test]
+    fn cache_invalida_ante_escritura_extranjera_en_la_misma_conexion() {
+        let path = crate::tests_comunes::corpus_sintetico();
+        let repo =
+            RepositorioSqlite::abrir_con_denylist(path.to_str().unwrap(), vec![]).unwrap();
+        let mut cache = CacheChunks::nueva();
+        let cargar = |r: &RepositorioSqlite| r.cargar_chunks();
+        let ids = |c: &Arc<Vec<ChunkRag>>| -> Vec<String> {
+            c.iter().map(|c| c.id.clone()).collect()
+        };
+        let (chunks, _, _) = cache.obtener_o_cargar(&repo, cargar).unwrap();
+        assert!(ids(&chunks).contains(&"chunk-1".to_string()));
+        assert_eq!(repo.revisiones_calculadas(), 1);
+
+        // Inserción extranjera: entra en la próxima consulta.
+        insertar_chunk_foraneo(&path, "chunk-nuevo", "item-3", "texto nuevo singular");
+        let (chunks, _, _) = cache.obtener_o_cargar(&repo, cargar).unwrap();
+        assert_eq!(repo.revisiones_calculadas(), 2);
+        assert!(ids(&chunks).contains(&"chunk-nuevo".to_string()));
+
+        // Edición extranjera (el escritorio borra y reinserta): llega el
+        // texto vigente, no el viejo.
+        borrar_chunk_foraneo(&path, "chunk-1");
+        insertar_chunk_foraneo(&path, "chunk-1", "item-1", "texto corregido singular");
+        let (chunks, _, _) = cache.obtener_o_cargar(&repo, cargar).unwrap();
+        assert_eq!(repo.revisiones_calculadas(), 3);
+        let texto = chunks
+            .iter()
+            .find(|c| c.id == "chunk-1")
+            .map(|c| c.text_content.as_str());
+        assert_eq!(texto, Some("texto corregido singular"));
+
+        // Borrado extranjero: no vuelve por ninguna pierna.
+        borrar_chunk_foraneo(&path, "chunk-2");
+        let (chunks, _, _) = cache.obtener_o_cargar(&repo, cargar).unwrap();
+        assert_eq!(repo.revisiones_calculadas(), 4);
+        assert!(chunks.iter().all(|c| c.id != "chunk-2"));
+    }
+
+    /// Una conexión nueva nunca reusa la verificación de otra: su 1.ª
+    /// consulta recalcula y la 2.ª ya toma el atajo.
+    #[test]
+    fn cache_nueva_conexion_recalcula_una_vez_y_reusa() {
+        let path = crate::tests_comunes::corpus_sintetico();
+        let repo1 =
+            RepositorioSqlite::abrir_con_denylist(path.to_str().unwrap(), vec![]).unwrap();
+        let mut cache = CacheChunks::nueva();
+        cache.obtener_o_cargar(&repo1, |r| r.cargar_chunks()).unwrap();
+        cache.obtener_o_cargar(&repo1, |r| r.cargar_chunks()).unwrap();
+        assert_eq!(repo1.revisiones_calculadas(), 1);
+
+        let repo2 =
+            RepositorioSqlite::abrir_con_denylist(path.to_str().unwrap(), vec![]).unwrap();
+        cache.obtener_o_cargar(&repo2, |r| r.cargar_chunks()).unwrap();
+        assert_eq!(repo2.revisiones_calculadas(), 1);
+        cache.obtener_o_cargar(&repo2, |r| r.cargar_chunks()).unwrap();
+        assert_eq!(repo2.revisiones_calculadas(), 1);
+    }
+
+    /// Un `cargar(repo)` fallido no deja verificación rancia: la próxima
+    /// llamada vuelve a verificar y recarga lo vigente.
+    #[test]
+    fn cache_un_cargar_fallido_no_deja_verificacion_rancia() {
+        let path = crate::tests_comunes::corpus_sintetico();
+        let repo =
+            RepositorioSqlite::abrir_con_denylist(path.to_str().unwrap(), vec![]).unwrap();
+        let mut cache = CacheChunks::nueva();
+        cache.obtener_o_cargar(&repo, |r| r.cargar_chunks()).unwrap();
+        assert_eq!(repo.revisiones_calculadas(), 1);
+
+        insertar_chunk_foraneo(&path, "chunk-nuevo", "item-3", "texto nuevo singular");
+        let fallo = cache.obtener_o_cargar(&repo, |_: &RepositorioSqlite| {
+            Err::<Vec<ChunkRag>, String>("corte de red".into())
+        });
+        assert!(fallo.is_err());
+        assert!(
+            cache.ultima_verificacion.is_none(),
+            "un cargar fallido debe limpiar ultima_verificacion (fail-closed)"
+        );
+        assert_eq!(repo.revisiones_calculadas(), 2);
+
+        let (chunks, _, _) = cache.obtener_o_cargar(&repo, |r| r.cargar_chunks()).unwrap();
+        assert_eq!(repo.revisiones_calculadas(), 3);
+        assert!(chunks.iter().any(|c| c.id == "chunk-nuevo"));
+    }
+
+    /// Un commit extranjero durante `cargar()` (después de leer `data_version`
+    /// y leer las filas) debe invalidar la siguiente consulta: falla si la
+    /// caché guardara `data_version` después de cargar.
+    #[test]
+    fn cache_reverifica_un_commit_durante_la_carga() {
+        let path = crate::tests_comunes::corpus_sintetico();
+        let repo =
+            RepositorioSqlite::abrir_con_denylist(path.to_str().unwrap(), vec![]).unwrap();
+        let mut cache = CacheChunks::nueva();
+
+        let (antes, _, rev_antes) = cache
+            .obtener_o_cargar(&repo, |r| {
+                let chunks = r.cargar_chunks()?;
+                insertar_chunk_foraneo(
+                    &path,
+                    "chunk-durante",
+                    "item-3",
+                    "commit durante carga",
+                );
+                Ok(chunks)
+            })
+            .unwrap();
+        assert!(antes.iter().all(|c| c.id != "chunk-durante"));
+
+        let (despues, indice, rev_despues) =
+            cache.obtener_o_cargar(&repo, |r| r.cargar_chunks()).unwrap();
+        assert_eq!(repo.revisiones_calculadas(), 2);
+        assert_ne!(rev_antes, rev_despues);
+        assert_eq!(despues[indice["chunk-durante"]].id, "chunk-durante");
+    }
+
+    /// Sin revisión calculable (sin tabla `rag_chunks`) el atajo nunca se
+    /// toma: cada consulta vuelve a intentarlo.
+    #[test]
+    fn cache_sin_revision_nunca_toma_el_atajo() {
+        let repo = repo_fantasma();
+        let mut cache = CacheChunks::nueva();
+        let _ = cache.obtener_o_cargar(&repo, |_| Ok(Vec::<ChunkRag>::new()));
+        let _ = cache.obtener_o_cargar(&repo, |_| Ok(Vec::<ChunkRag>::new()));
+        assert_eq!(repo.revisiones_calculadas(), 2);
+    }
+
+    /// Inserción extranjera directa (más su fila FTS), como la haría otra
+    /// conexión del escritorio entre dos consultas.
+    fn insertar_chunk_foraneo(path: &std::path::Path, id: &str, item: &str, texto: &str) {
+        let emb: Vec<u8> = vec![0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00];
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute(
+            "INSERT INTO rag_chunks (id, asset_id, item_id, source_kind, source_id, \
+             chunk_ordinal, text_content, start_char, end_char, source_text_hash, \
+             chunking_contract, embedding, embedding_model, embedding_contract, dimensions) \
+             VALUES (?1, ?1, ?2, 'transcription', 'src', 0, ?3, 0, 100, 'hash', \
+                     'test', ?4, 'bge-m3', 'test', 1024)",
+            rusqlite::params![id, item, texto, emb],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rag_chunks_fts (chunk_id, text_content) VALUES (?1, ?2)",
+            rusqlite::params![id, texto],
+        )
+        .unwrap();
+    }
+
+    /// Borrado extranjero directo (más su fila FTS).
+    fn borrar_chunk_foraneo(path: &std::path::Path, id: &str) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute("DELETE FROM rag_chunks WHERE id = ?1", rusqlite::params![id])
+            .unwrap();
+        conn.execute(
+            "DELETE FROM rag_chunks_fts WHERE chunk_id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    }
+
     fn repo_fantasma() -> RepositorioSqlite {
-        // Base vacía en un archivo temporal: el cierre de carga no la consulta.
-        let path =
-            std::env::temp_dir().join(format!("entropia-cache-test-{}.sqlite", std::process::id()));
+        // Base vacía única por llamada: evita carreras entre tests en paralelo.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "entropia-cache-test-{}-{n}.sqlite",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&path);
         let _ = rusqlite::Connection::open(&path).unwrap();
         RepositorioSqlite::abrir_con_denylist(path.to_str().unwrap(), vec![]).unwrap()

@@ -11,6 +11,12 @@ use rusqlite::{params, params_from_iter, Connection, OpenFlags, ToSql};
 
 use crate::configuracion::colecciones_excluidas;
 
+/// Contador monotónico de conexiones: cada `RepositorioSqlite` recibe un
+/// identificador único al construirse (nunca direcciones de puntero, que
+/// se reusan y romperían el alcance por conexión de la caché).
+static SIGUIENTE_CONEXION_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 /// Una fuente documental (fragmento) con su texto, para el agente.
 #[derive(Debug, Clone)]
 pub struct Fuente {
@@ -97,6 +103,12 @@ pub struct Cobertura {
 pub struct RepositorioSqlite {
     conn: Connection,
     denylist: Vec<String>,
+    /// Identificador único de esta conexión (alcance de la caché).
+    id_conexion: u64,
+    /// Veces que se calculó `revision_chunks()` (solo tests: coste cero
+    /// fuera de ellos; sirve para fijar el atajo de `data_version`).
+    #[cfg(test)]
+    revisiones_calculadas: std::sync::atomic::AtomicUsize,
 }
 
 impl RepositorioSqlite {
@@ -109,7 +121,14 @@ impl RepositorioSqlite {
     pub fn abrir_con_denylist(path: &str, denylist: Vec<String>) -> Result<Self, String> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
         let conn = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
-        Ok(Self { conn, denylist })
+        Ok(Self {
+            conn,
+            denylist,
+            id_conexion: SIGUIENTE_CONEXION_ID
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(test)]
+            revisiones_calculadas: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
     /// La denylist vigente (para el snapshot de reproducibilidad del job).
@@ -190,6 +209,9 @@ ORDER BY rc.id"
     /// así que una regeneración le da una fila nueva. Leer los vectores
     /// costaría lo mismo que recargarlos, que es lo que la caché evita.
     pub fn revision_chunks(&self) -> Result<String, String> {
+        #[cfg(test)]
+        self.revisiones_calculadas
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (clausula, nombres) = self.clausula_no_excluidas();
         let sql = format!(
             "\
@@ -228,6 +250,28 @@ ORDER BY rc.id"
             }
         }
         Ok(format!("{n}:{hash:016x}"))
+    }
+
+    /// Identificador de esta conexión (la caché solo reusa la verificación
+    /// de la misma conexión).
+    pub(crate) fn id_conexion(&self) -> u64 {
+        self.id_conexion
+    }
+
+    /// Versión de los datos que ve esta conexión (`PRAGMA data_version`:
+    /// cambia con cada escritura confirmada, sin recorrer el corpus).
+    pub(crate) fn data_version(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Veces que se calculó `revision_chunks()` en esta conexión (solo
+    /// tests: fija cuántas revisiones paga cada consulta de la caché).
+    #[cfg(test)]
+    pub(crate) fn revisiones_calculadas(&self) -> usize {
+        self.revisiones_calculadas
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Páginas con texto y **sin chunks** que coinciden con la consulta, de
