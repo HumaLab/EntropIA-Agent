@@ -54,7 +54,12 @@ Protocolo: \
 \"rationale\": \"...\", \"error_kind\": \"alias_conflict\" | \"era_conflict\" | \"ref_conflict\" | \"knowledge_lack\" | null}. \
 supported: la evidencia sostiene la afirmación. partially_supported: sostiene una parte y el \
 resto excede la evidencia. contradicted: la evidencia contradice la afirmación. \
-unverifiable: no hay evidencia suficiente para decidir.";
+unverifiable: no hay evidencia suficiente para decidir. \
+5) Una evidencia puede traer la fecha de su documento. Dos documentos de momentos distintos \
+que describen estados distintos registran un cambio en el tiempo, no una contradicción: \
+usá contradicted solo cuando la evidencia contradice la afirmación para el mismo momento. \
+Si la afirmación no fija el momento y la evidencia de distintas fechas difiere, respondé \
+partially_supported o unverifiable con error_kind era_conflict.";
 
 /// Prompt del redactor de papers (PLAN §3, Modo 2): separación estricta de
 /// provenance en 4 clases y frontera de confianza.

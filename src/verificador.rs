@@ -28,6 +28,11 @@ pub struct EvidenciaConTexto {
     pub span_end: i64,
     pub texto_fuente: String,
     pub relacion: String,
+    /// Fecha del documento de la evidencia, tal como su precisión la sostiene
+    /// (`1965-03`, `1965-03-17`). Llega al modelo junto a la cita: sin ella,
+    /// dos fuentes de momentos distintos que describen estados distintos se
+    /// leen como contradicción (informe integral §4, caso crítico E6).
+    pub fecha: Option<String>,
 }
 
 /// Modo de verificación.
@@ -249,7 +254,10 @@ impl<'a> Verificador<'a> {
     fn entailment_llm(&self, claim: &str, validas: &[&EvidenciaConTexto]) -> IntentoLlm {
         let evidencia_bloque = validas
             .iter()
-            .map(|e| format!("[{}]\n{}\n", e.id, e.quote))
+            .map(|e| match &e.fecha {
+                Some(fecha) => format!("[{}] (documento fechado: {fecha})\n{}\n", e.id, e.quote),
+                None => format!("[{}]\n{}\n", e.id, e.quote),
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let mensajes = vec![
@@ -372,6 +380,7 @@ mod tests {
             span_end: fin as i64,
             texto_fuente: texto.into(),
             relacion: relacion.into(),
+            fecha: None,
         }
     }
 

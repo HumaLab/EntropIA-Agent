@@ -5434,3 +5434,65 @@ fn con_paginas_sin_chunks_el_trabajo_recupera_la_pagina_sin_procesar() {
     let fuente = fuente.expect("the page's source must open");
     assert_eq!(fuente["sources"][0]["path"], "escaneos/sin-fecha.jpg");
 }
+
+/// E6 end to end: the date the engine reads from a document title reaches the
+/// verifier next to the quote it checks.
+#[test]
+fn la_fecha_del_documento_llega_al_verificador_junto_a_la_cita() {
+    struct Capturador {
+        base: Model,
+        verificador: std::cell::RefCell<Vec<String>>,
+    }
+    impl ClienteLlm for Capturador {
+        fn modelo(&self) -> &str {
+            self.base.modelo()
+        }
+        fn ultimo_costo(&self) -> Option<f64> {
+            self.base.ultimo_costo()
+        }
+        fn turno_agente(&self, m: &[Value], t: &[Value]) -> Result<TurnoAgente, String> {
+            if m[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Sos el Verificador de EntropIA.")
+            {
+                self.verificador
+                    .borrow_mut()
+                    .push(m[1]["content"].as_str().unwrap().to_string());
+            }
+            self.base.turno_agente(m, t)
+        }
+    }
+    let path = common::crear_corpus_sintetico();
+    let repo = RepositorioSqlite::abrir(path.to_str().unwrap()).unwrap();
+    let db = EstadoDb::abrir_en_memoria().unwrap();
+    let dir = path.with_extension("fechas-verificador-artifacts");
+    let m = Capturador {
+        base: Model {
+            calls: Cell::new(0),
+            invent: false,
+            block: false,
+            questions: 4,
+            quote_falsa: false,
+            sin_pasajes: false,
+            replan_identico: false,
+        },
+        verificador: std::cell::RefCell::new(Vec::new()),
+    };
+    let s = create(&db, &repo, &m, &dir);
+    let id = s["job"]["id"].as_str().unwrap().to_owned();
+    let out = correr(&db, &repo, &m, &dir, &id);
+    let evidencia = artefacto(&out, "archive")["evidence"].clone();
+    let fecha = evidencia[0]["document_date"]["display"]
+        .as_str()
+        .expect("the first evidence has a dated title")
+        .to_string();
+    let pedidos = m.verificador.borrow();
+    assert!(!pedidos.is_empty(), "the verifier was never called");
+    assert!(
+        pedidos
+            .iter()
+            .any(|p| p.contains(&format!("(documento fechado: {fecha})"))),
+        "{pedidos:?}"
+    );
+}

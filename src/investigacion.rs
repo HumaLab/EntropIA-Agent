@@ -2692,6 +2692,13 @@ impl Engine<'_> {
             .iter()
             .filter_map(|e| Some((e["id"].as_str()?, e["text"].as_str().unwrap_or(""))))
             .collect();
+        // La fecha de cada documento, con la precisión que la sostiene: el
+        // verificador la necesita para no leer un cambio en el tiempo como
+        // contradicción.
+        let fechas: HashMap<&str, &str> = evidencia
+            .iter()
+            .filter_map(|e| Some((e["id"].as_str()?, e["document_date"]["display"].as_str()?)))
+            .collect();
         let cobertura = self.repo.cobertura();
         let agotado = LlmAgotado;
         let mut sin_presupuesto = false;
@@ -2727,6 +2734,7 @@ impl Engine<'_> {
                         .unwrap_or_default()
                         .to_string(),
                     relacion: "supports".into(),
+                    fecha: fechas.get(q.evidence_id.as_str()).map(|f| f.to_string()),
                 })
                 .collect();
             let modo = if claim.interpretative {
