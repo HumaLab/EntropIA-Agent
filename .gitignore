@@ -7,5 +7,6 @@ bench/candidatas/*-revision.html
 *.sqlite-shm
 *.sqlite-wal
 
-# Cache local de herramientas del agente de desarrollo.
+# Cache y seguimiento local de herramientas del agente de desarrollo.
 /.atl/
+/odd/
