@@ -189,8 +189,6 @@ record (plans, decisions, verifications, memory) lives in a separate file,
   documents are sent to that service for processing. Keep this in mind if your archive
   contains sensitive material.
 
-Pending work is detailed in [`pendientes.md`](pendientes.md) (in Spanish).
-
 ---
 
 ## An example

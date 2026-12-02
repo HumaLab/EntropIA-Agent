@@ -186,8 +186,6 @@ aparte, `estado.sqlite`.
   de tus documentos se envían a ese servicio para procesarlos. Tenelo en cuenta si tu
   archivo contiene material sensible.
 
-El detalle de lo pendiente está en [`pendientes.md`](pendientes.md).
-
 ---
 
 ## Un ejemplo
