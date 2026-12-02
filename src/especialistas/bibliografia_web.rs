@@ -6,6 +6,7 @@
 //! evidencia queda `unverifiable` (§6.1, §11#8). Las obras externas son
 //! fuentes de **clase 4** (provenance, §3).
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -21,16 +22,44 @@ pub struct Obra {
     pub open_access: bool,
 }
 
+/// Cliente HTTP compartido con keep-alive: reutiliza la misma conexión TCP
+/// entre búsquedas consecutivas en vez de construir un cliente por llamado.
+static CLIENTE: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+
+/// Devuelve el cliente compartido, construyéndolo una sola vez.
+///
+/// Un fallo de construcción no queda cacheado: el próximo llamado reintenta
+/// construirlo (solo `get()`, `build()?` y `get_or_init`, sin APIs inestables).
+fn obtener_o_construir<T, E>(
+    celda: &OnceLock<T>,
+    construir: impl FnOnce() -> Result<T, E>,
+) -> Result<&T, E> {
+    if let Some(valor) = celda.get() {
+        return Ok(valor);
+    }
+    let construido = construir()?;
+    Ok(celda.get_or_init(|| construido))
+}
+
+fn cliente() -> Result<&'static reqwest::blocking::Client, String> {
+    obtener_o_construir(&CLIENTE, || {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("OpenAlex: no se pudo crear el cliente: {e}"))
+    })
+}
+
 /// Busca metadata estructurada en OpenAlex.
 pub fn buscar_openalex(query: &str) -> Result<Vec<Obra>, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("OpenAlex: no se pudo crear el cliente: {e}"))?;
-    let url = format!(
-        "https://api.openalex.org/works?search={}&per-page=5",
-        urlencode(query)
-    );
+    buscar_openalex_en("https://api.openalex.org", query)
+}
+
+/// Variante testeable contra un servidor local: misma ruta de cliente que
+/// `buscar_openalex`, parametrizando la URL base (sin red externa en tests).
+fn buscar_openalex_en(base_url: &str, query: &str) -> Result<Vec<Obra>, String> {
+    let client = cliente()?;
+    let url = format!("{base_url}/works?search={}&per-page=5", urlencode(query));
     let response = client
         .get(&url)
         .send()
@@ -149,5 +178,130 @@ mod tests {
             .unwrap();
         let res = client.get("http://127.0.0.1:9/works?search=x").send();
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn degradacion_en_puerto_cerrado_conserva_el_prefijo() {
+        let err = buscar_openalex_en("http://127.0.0.1:9", "huelga").unwrap_err();
+        assert!(
+            err.starts_with("OpenAlex no respondió"),
+            "prefijo exacto de degradación: {err}"
+        );
+    }
+
+    fn servidor_local(
+        respuesta: &'static str,
+        peticiones: usize,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let aceptadas = Arc::new(AtomicUsize::new(0));
+        let aceptadas_srv = Arc::clone(&aceptadas);
+        let handle = std::thread::spawn(move || {
+            let mut servidas = 0;
+            while servidas < peticiones {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                aceptadas_srv.fetch_add(1, Ordering::SeqCst);
+                s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                while servidas < peticiones {
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    if req.is_empty() {
+                        break;
+                    }
+                    if s.write_all(respuesta.as_bytes()).is_err() || s.flush().is_err() {
+                        break;
+                    }
+                    servidas += 1;
+                }
+            }
+        });
+        (format!("http://{addr}"), aceptadas, handle)
+    }
+
+    #[test]
+    fn llamadas_consecutivas_reutilizan_una_sola_conexion_keep_alive() {
+        use std::sync::atomic::Ordering;
+
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nContent-Type: application/json\r\nConnection: keep-alive\r\n\r\n{\"results\":[]}";
+        let (base, aceptadas, srv) = servidor_local(resp, 2);
+        buscar_openalex_en(&base, "huelga").unwrap();
+        buscar_openalex_en(&base, "paro").unwrap();
+        srv.join().unwrap();
+        assert_eq!(
+            aceptadas.load(Ordering::SeqCst),
+            1,
+            "dos consultas consecutivas deben reutilizar una sola conexión keep-alive"
+        );
+    }
+
+    #[test]
+    fn inicializacion_fallible_reintenta_sin_cachear_el_error() {
+        let celda: OnceLock<String> = OnceLock::new();
+        let mut intentos = 0;
+        let r1 = obtener_o_construir(&celda, || {
+            intentos += 1;
+            Err::<String, _>("boom".to_string())
+        });
+        assert!(r1.is_err());
+        assert!(celda.get().is_none(), "un build fallido no debe cachearse");
+
+        let r2 = obtener_o_construir(&celda, || {
+            intentos += 1;
+            Ok::<_, String>("cliente".to_string())
+        })
+        .unwrap();
+        let puntero = r2 as *const String;
+
+        let r3 = obtener_o_construir(&celda, || {
+            intentos += 1;
+            Ok::<_, String>("otro".to_string())
+        })
+        .unwrap();
+        assert_eq!(r3 as *const String, puntero);
+        assert_eq!(intentos, 2, "tras el primer Ok reutiliza sin reconstruir");
+    }
+
+    #[test]
+    fn error_http_conserva_el_prefijo_de_estado() {
+        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror";
+        let (base, _, srv) = servidor_local(resp, 1);
+        let err = buscar_openalex_en(&base, "huelga").unwrap_err();
+        srv.join().unwrap();
+        assert!(
+            err.starts_with("OpenAlex devolvió el estado"),
+            "prefijo exacto de estado: {err}"
+        );
+    }
+
+    #[test]
+    fn json_invalido_en_consulta_conserva_el_prefijo() {
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nno es json";
+        let (base, _, srv) = servidor_local(resp, 1);
+        let err = buscar_openalex_en(&base, "huelga").unwrap_err();
+        srv.join().unwrap();
+        assert!(
+            err.starts_with("OpenAlex: JSON inválido"),
+            "prefijo exacto de JSON: {err}"
+        );
     }
 }
