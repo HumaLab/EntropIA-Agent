@@ -37,7 +37,17 @@ const RECORTE: &str = "c-conflicto";
 fn recuperar(rec: &Recuperador, path: &std::path::Path, consulta: &str) -> Vec<(String, String)> {
     // A fresh connection per step, as the desktop opens one per request.
     let repo = RepositorioSqlite::abrir(path.to_str().unwrap()).unwrap();
-    rec.recuperar_en_colecciones(&repo, consulta, &[RECORTE.to_string()], 16)
+    recuperar_con(rec, &repo, consulta)
+}
+
+/// Same-connection retrieval: the `data_version` shortcut must still see
+/// foreign commits made through another connection between two queries.
+fn recuperar_con(
+    rec: &Recuperador,
+    repo: &RepositorioSqlite,
+    consulta: &str,
+) -> Vec<(String, String)> {
+    rec.recuperar_en_colecciones(repo, consulta, &[RECORTE.to_string()], 16)
         .fragmentos
         .into_iter()
         .map(|f| (f.chunk_id, f.texto))
@@ -182,4 +192,45 @@ fn every_retrieval_reports_the_corpus_revision_it_saw() {
         .recuperar_en_colecciones(&repo, "huelga", &[RECORTE.to_string()], 16)
         .revision_corpus;
     assert_ne!(r1, r3, "a mutated corpus must report a new revision");
+}
+
+/// Same-connection freshness: a foreign insert, edit (delete + insert, as
+/// the desktop does), and delete between two queries on the SAME
+/// `RepositorioSqlite` are reflected in the retrieved chunks at once — the
+/// `data_version` shortcut must never serve a stale corpus.
+#[test]
+fn same_connection_sees_foreign_insert_edit_and_delete_at_once() {
+    let path = common::crear_corpus_sintetico();
+    let rec = recuperador();
+    let repo = RepositorioSqlite::abrir(path.to_str().unwrap()).unwrap();
+
+    let antes = recuperar_con(&rec, &repo, "salmonera");
+    assert!(antes.iter().all(|(id, _)| id != "chunk-nuevo"));
+
+    // Foreign insert: visible in the next query on the same connection.
+    let conn = Connection::open(&path).unwrap();
+    insertar_chunk(&conn, "chunk-nuevo", "item-3", "la salmonera cerró sus puertas");
+    let despues = recuperar_con(&rec, &repo, "salmonera");
+    assert!(
+        despues.iter().any(|(id, _)| id == "chunk-nuevo"),
+        "the new chunk must reach the results: {despues:?}"
+    );
+
+    // Foreign edit (OCR correction): the current text arrives, not the old.
+    borrar_chunk(&conn, "chunk-1");
+    insertar_chunk(&conn, "chunk-1", "item-1", "huelga general de la pesca en abril");
+    let editado = recuperar_con(&rec, &repo, "huelga");
+    let texto = editado
+        .iter()
+        .find(|(id, _)| id == "chunk-1")
+        .map(|(_, t)| t.as_str());
+    assert_eq!(texto, Some("huelga general de la pesca en abril"));
+
+    // Foreign delete: never retrieved again on the same connection.
+    borrar_chunk(&conn, "chunk-2");
+    let borrado = recuperar_con(&rec, &repo, "asamblea");
+    assert!(
+        borrado.iter().all(|(id, _)| id != "chunk-2"),
+        "a deleted chunk came back through the vector leg: {borrado:?}"
+    );
 }
