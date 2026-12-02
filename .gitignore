@@ -10,3 +10,4 @@ bench/candidatas/*-revision.html
 # Cache y seguimiento local de herramientas del agente de desarrollo.
 /.atl/
 /odd/
+/docs/superpowers/
