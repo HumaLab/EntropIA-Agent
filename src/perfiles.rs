@@ -86,7 +86,7 @@ const TRAYECTORIAS: Perfil = Perfil {
         "Prioriza evidencia que nombra actores: los hechos sin actor identificable quedan sub-representados, y un actor nombrado de una forma no prevista queda fuera del recorrido.",
     // Más alto que el general porque la modalidad pide una consulta por cada
     // variante del nombre, cargo y organización de cada actor. Valor
-    // provisional hasta que el bench lo mida (pendientes.md §1.1 y §2).
+    // provisional hasta que el bench lo mida.
     max_consultas: 30,
 };
 
