@@ -63,7 +63,7 @@ pub mod rangos {
 
 /// Nombres de los campos, en el orden del contrato JSON. Es la lista que
 /// viaja en el error de un campo desconocido.
-pub const CAMPOS: [&str; 14] = [
+pub const CAMPOS: [&str; 15] = [
     "max_tokens_salida",
     "temperatura",
     "timeout_s",
@@ -78,6 +78,7 @@ pub const CAMPOS: [&str; 14] = [
     "snippet_max",
     "max_consultas",
     "paginas_sin_chunks",
+    "razonamiento",
 ];
 
 /// Parámetros del agente, congelados en el job al crearlo.
@@ -123,6 +124,28 @@ pub struct ParametrosAgente {
     /// muestra.
     #[serde(deserialize_with = "bool_o_nulo")]
     pub paginas_sin_chunks: bool,
+    /// Esfuerzo de razonamiento pedido al modelo: uno de
+    /// [`RAZONAMIENTOS`]. `model` no manda la clave y deja decidir al modelo.
+    /// Un `null` vale el default, por la misma razón que `paginas_sin_chunks`.
+    #[serde(deserialize_with = "razonamiento_o_nulo")]
+    pub razonamiento: String,
+}
+
+/// Valores admitidos de `razonamiento`, en el orden en que los ofrece la
+/// solapa: `model` deja decidir al modelo, el resto es el esfuerzo que viaja
+/// en `reasoning.effort`.
+pub const RAZONAMIENTOS: [&str; 5] = ["model", "none", "low", "medium", "high"];
+
+/// Esfuerzo por defecto: el intermedio.
+pub const RAZONAMIENTO_DEFAULT: &str = "medium";
+
+/// Un texto, o `null` como el default (ver `razonamiento`).
+fn razonamiento_o_nulo<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?
+        .unwrap_or_else(|| RAZONAMIENTO_DEFAULT.to_string()))
 }
 
 /// `true`/`false`, o `null` como `false` (ver `paginas_sin_chunks`).
@@ -153,6 +176,7 @@ impl Default for ParametrosAgente {
                 .map(|(id, tope)| (id.to_string(), tope))
                 .collect(),
             paginas_sin_chunks: false,
+            razonamiento: RAZONAMIENTO_DEFAULT.to_string(),
         }
     }
 }
@@ -197,6 +221,13 @@ impl ParametrosAgente {
             ));
         }
         en_rango("timeout_s", self.timeout_s, rangos::TIMEOUT_S)?;
+        if !RAZONAMIENTOS.contains(&self.razonamiento.as_str()) {
+            return Err(format!(
+                "razonamiento debe ser uno de {} (recibido: «{}»)",
+                RAZONAMIENTOS.join(", "),
+                self.razonamiento
+            ));
+        }
         if self.esperas_reintento_s.len() > rangos::ESPERAS_REINTENTO {
             return Err(format!(
                 "esperas_reintento_s debe tener entre 0 y {} valores (recibido: {})",

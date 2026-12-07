@@ -49,7 +49,8 @@ Forma completa, con los valores por defecto:
       "trayectorias": 30,
       "cronologia": 20
     },
-    "paginas_sin_chunks": false
+    "paginas_sin_chunks": false,
+    "razonamiento": "medium"
   }
 }
 ```
@@ -90,6 +91,7 @@ describen la consecuencia visible, no solo el número.
 | `snippet_max` | Caracteres por fragmento en los documentos que se mandan al rerank y en la salida de la búsqueda léxica. | `1600` | 100 – 100000 | El reranker ve más texto por candidato: juzga mejor pasajes que empiezan al final del fragmento, y consume más tokens. | El reranker ve menos texto: más barato y más ciego a los pasajes que caen después del corte. |
 | `max_consultas` | Cuántas consultas puede proponer el plan, por identificador de modalidad. Una modalidad sin entrada conserva su tope de tabla. | `{"general": 20, "trayectorias": 30, "cronologia": 20}` | cada valor 1 – 200; las claves tienen que ser modalidades existentes | Más consultas por plan: más cobertura del corpus, más llamadas de búsqueda (no se descuentan del presupuesto del modelo) y más evidencia para el archivo. | Menos consultas: búsqueda más barata y rápida, cobertura más angosta. |
 | `paginas_sin_chunks` | Suma una pierna léxica sobre las páginas que tienen texto (OCR o transcripción) pero todavía no tienen chunks, con las mismas reglas de recorte y denylist. La evidencia que trae lleva `retrieval_unit: "page"` y un id `page:<asset>`. | `false` | `true` o `false` | Las páginas sin procesar dejan de ser invisibles para la investigación, como ya lo son para el chat; el reranker recibe más candidatos. | Solo se recuperan chunks: el comportamiento anterior. |
+| `razonamiento` | Esfuerzo de razonamiento que se pide al modelo en cada turno (`reasoning.effort` de OpenRouter). `model` no manda la clave y deja decidir al modelo; `none` lo apaga. Si el modelo rechaza el esfuerzo pedido con un 400, el turno se repite una vez sin la clave. | `"medium"` | `model`, `none`, `low`, `medium` o `high` | Más análisis antes de cada respuesta: mejor planificación y lectura del archivo, más tokens de salida (cuentan contra `max_tokens_salida`), más costo y más tiempo por turno. | Respuestas más rápidas y baratas; con `none` el modelo contesta sin pensar, y en tareas largas puede razonar peor. |
 
 ## Reglas de validación
 
@@ -103,7 +105,7 @@ lotes_archivo_bytes[0] debe estar entre 1000 y 1000000 (recibido: 500)
 lotes_archivo_bytes debe ser estrictamente decreciente: lotes_archivo_bytes[1] (48000) no es menor que lotes_archivo_bytes[0] (48000)
 fragmento_archivo_bytes (8000) no puede superar el primer lote de archivo (4000)
 max_consultas nombra un perfil desconocido: «biografia»; disponibles: general, trayectorias, cronologia
-Parámetros del agente: campo desconocido «temperaturaa». Campos válidos: max_tokens_salida, temperatura, timeout_s, esperas_reintento_s, lotes_archivo_bytes, fragmento_archivo_bytes, ventana_cita, preguntas_minimas, rerank_depth, leg_k, rrf_k, snippet_max, max_consultas, paginas_sin_chunks
+Parámetros del agente: campo desconocido «temperaturaa». Campos válidos: max_tokens_salida, temperatura, timeout_s, esperas_reintento_s, lotes_archivo_bytes, fragmento_archivo_bytes, ventana_cita, preguntas_minimas, rerank_depth, leg_k, rrf_k, snippet_max, max_consultas, paginas_sin_chunks, razonamiento
 ```
 
 Las reglas que cruzan campos son dos:

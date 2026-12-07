@@ -432,3 +432,85 @@ fn las_esperas_configuradas_deciden_cuantos_intentos_hace_el_cliente() {
     assert_eq!(cliente.ultimo_reintentos(), 3);
     assert_eq!(servidor.pedidos(), 4);
 }
+
+#[test]
+fn por_defecto_el_pedido_razona_con_esfuerzo_intermedio() {
+    let servidor = ServidorFalso::nuevo(vec![Guion::Completa(respuesta("200 OK", &ok()))]);
+    let cliente =
+        ClienteLlmOpenRouter::con_ajustes("clave", "modelo", ajustes(servidor.url.clone()));
+    turno(&cliente).unwrap();
+    assert_eq!(servidor.cuerpo(0)["reasoning"], json!({"effort": "medium"}));
+}
+
+#[test]
+fn el_razonamiento_configurado_viaja_y_model_no_manda_la_clave() {
+    for (razonamiento, esperado) in [
+        ("none", Some(json!({"effort": "none"}))),
+        ("high", Some(json!({"effort": "high"}))),
+        ("model", None),
+    ] {
+        let servidor = ServidorFalso::nuevo(vec![Guion::Completa(respuesta("200 OK", &ok()))]);
+        let parametros = ParametrosAgente {
+            razonamiento: razonamiento.to_string(),
+            timeout_s: 5,
+            esperas_reintento_s: vec![],
+            ..ParametrosAgente::default()
+        };
+        let cliente = ClienteLlmOpenRouter::con_parametros_en(
+            "clave",
+            "modelo",
+            servidor.url.clone(),
+            &parametros,
+        );
+        turno(&cliente).unwrap();
+        assert_eq!(
+            servidor.cuerpo(0).get("reasoning").cloned(),
+            esperado,
+            "{razonamiento}"
+        );
+    }
+}
+
+#[test]
+fn un_modelo_que_rechaza_el_razonamiento_recibe_el_pedido_sin_la_clave() {
+    let servidor = ServidorFalso::nuevo(vec![
+        Guion::Completa(respuesta(
+            "400 Bad Request",
+            "{\"error\":{\"message\":\"Reasoning is mandatory for this endpoint\"}}",
+        )),
+        Guion::Completa(respuesta("200 OK", &ok())),
+    ]);
+    let parametros = ParametrosAgente {
+        razonamiento: "none".to_string(),
+        timeout_s: 5,
+        esperas_reintento_s: vec![],
+        ..ParametrosAgente::default()
+    };
+    let cliente = ClienteLlmOpenRouter::con_parametros_en(
+        "clave",
+        "modelo",
+        servidor.url.clone(),
+        &parametros,
+    );
+    turno(&cliente).unwrap();
+    assert_eq!(servidor.pedidos(), 2);
+    assert_eq!(servidor.cuerpo(0)["reasoning"], json!({"effort": "none"}));
+    assert!(servidor.cuerpo(1).get("reasoning").is_none());
+    assert_eq!(
+        cliente.ultimo_reintentos(),
+        0,
+        "no gasta un reintento de red"
+    );
+}
+
+#[test]
+fn otro_400_no_se_repite() {
+    let servidor = ServidorFalso::nuevo(vec![Guion::Completa(respuesta(
+        "400 Bad Request",
+        "{\"error\":{\"message\":\"messages is required\"}}",
+    ))]);
+    let cliente =
+        ClienteLlmOpenRouter::con_ajustes("clave", "modelo", ajustes(servidor.url.clone()));
+    assert!(turno(&cliente).is_err());
+    assert_eq!(servidor.pedidos(), 1);
+}

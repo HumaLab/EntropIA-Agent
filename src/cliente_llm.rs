@@ -23,6 +23,9 @@ pub struct ClienteLlmOpenRouter {
     max_tokens_salida: u32,
     /// Temperatura del pedido; la decide el job.
     temperatura: f64,
+    /// Esfuerzo de razonamiento (`reasoning.effort`); `None` no manda la
+    /// clave y deja decidir al modelo.
+    razonamiento: Option<String>,
     ultimo_costo: std::cell::Cell<Option<f64>>,
     reintentos: std::cell::Cell<i64>,
     ultimo_fin: std::cell::RefCell<Option<String>>,
@@ -132,6 +135,8 @@ impl ClienteLlmOpenRouter {
             timeout: ajustes.timeout,
             max_tokens_salida: parametros.max_tokens_salida,
             temperatura: parametros.temperatura,
+            razonamiento: (parametros.razonamiento != "model")
+                .then(|| parametros.razonamiento.clone()),
             ultimo_costo: std::cell::Cell::new(None),
             reintentos: std::cell::Cell::new(0),
             ultimo_fin: std::cell::RefCell::new(None),
@@ -160,6 +165,9 @@ impl ClienteLlmOpenRouter {
             "temperature": self.temperatura,
             "max_tokens": self.max_tokens_salida,
         });
+        if let Some(esfuerzo) = &self.razonamiento {
+            request["reasoning"] = json!({ "effort": esfuerzo });
+        }
         if !herramientas.is_empty() {
             request["tools"] = Value::Array(herramientas.to_vec());
             request["tool_choice"] = json!("auto");
@@ -176,7 +184,16 @@ impl ClienteLlmOpenRouter {
                     .unwrap_or(self.esperas[intento - 1]);
                 std::thread::sleep(espera);
             }
-            match self.intento(&request) {
+            let mut resultado = self.intento(&request);
+            // Un modelo que exige razonar contesta 400 al esfuerzo pedido: se
+            // repite una vez sin la clave, sin gastar un reintento de red.
+            if Self::rechaza_razonamiento(&resultado, &request) {
+                if let Some(cuerpo) = request.as_object_mut() {
+                    cuerpo.remove("reasoning");
+                }
+                resultado = self.intento(&request);
+            }
+            match resultado {
                 ResultadoIntento::Listo(turno) => return Ok(turno),
                 ResultadoIntento::Fatal(motivo) => return Err(motivo),
                 ResultadoIntento::Transitorio { motivo, espera } => {
@@ -189,6 +206,17 @@ impl ClienteLlmOpenRouter {
             .map(|(motivo, _)| motivo)
             .unwrap_or_else(|| "Fallo transitorio de OpenRouter".to_string());
         Err(format!("{motivo} tras {intentos} intentos"))
+    }
+
+    /// Si el fallo es el 400 de un modelo que rechaza el `reasoning` pedido.
+    /// Ningún otro 400 vale la pena repetir, de ahí la mirada al cuerpo.
+    fn rechaza_razonamiento(resultado: &ResultadoIntento, request: &Value) -> bool {
+        request.get("reasoning").is_some()
+            && matches!(
+                resultado,
+                ResultadoIntento::Fatal(motivo)
+                    if motivo.contains("400") && motivo.to_lowercase().contains("reasoning")
+            )
     }
 
     /// Un intento completo del turno: envío, lectura del cuerpo y parseo.

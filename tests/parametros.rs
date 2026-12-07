@@ -102,7 +102,7 @@ fn un_perfil_desconocido_en_max_consultas_se_rechaza() {
 fn un_campo_desconocido_se_rechaza_nombrando_los_validos() {
     assert_eq!(
         error_de(json!({"temperaturaa": 0.5})),
-        "Parámetros del agente: campo desconocido «temperaturaa». Campos válidos: max_tokens_salida, temperatura, timeout_s, esperas_reintento_s, lotes_archivo_bytes, fragmento_archivo_bytes, ventana_cita, preguntas_minimas, rerank_depth, leg_k, rrf_k, snippet_max, max_consultas, paginas_sin_chunks"
+        "Parámetros del agente: campo desconocido «temperaturaa». Campos válidos: max_tokens_salida, temperatura, timeout_s, esperas_reintento_s, lotes_archivo_bytes, fragmento_archivo_bytes, ventana_cita, preguntas_minimas, rerank_depth, leg_k, rrf_k, snippet_max, max_consultas, paginas_sin_chunks, razonamiento"
     );
 }
 
@@ -144,4 +144,23 @@ fn paginas_sin_chunks_acepta_un_booleano_y_un_nulo_vale_el_default() {
     assert!(!nulo.paginas_sin_chunks);
     assert!(!ParametrosAgente::default().paginas_sin_chunks);
     assert!(ParametrosAgente::desde_valor(&json!({"paginas_sin_chunks": 1})).is_err());
+}
+
+#[test]
+fn razonamiento_vale_medium_por_defecto_y_un_nulo_tambien() {
+    assert_eq!(ParametrosAgente::default().razonamiento, "medium");
+    let nulo = ParametrosAgente::desde_valor(&json!({"razonamiento": null})).unwrap();
+    assert_eq!(nulo.razonamiento, "medium");
+    for valor in ["model", "none", "low", "medium", "high"] {
+        let p = ParametrosAgente::desde_valor(&json!({ "razonamiento": valor })).unwrap();
+        assert_eq!(p.razonamiento, valor);
+    }
+}
+
+#[test]
+fn un_razonamiento_desconocido_se_rechaza_nombrando_los_validos() {
+    assert_eq!(
+        error_de(json!({"razonamiento": "max"})),
+        "razonamiento debe ser uno de model, none, low, medium, high (recibido: «max»)"
+    );
 }
