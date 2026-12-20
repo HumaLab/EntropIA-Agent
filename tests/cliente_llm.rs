@@ -514,3 +514,20 @@ fn otro_400_no_se_repite() {
     assert!(turno(&cliente).is_err());
     assert_eq!(servidor.pedidos(), 1);
 }
+
+#[test]
+fn los_tokens_informados_por_el_proveedor_quedan_a_la_vista() {
+    let con_uso = json!({"choices":[{"message":{"content":"listo"}}],"usage":{"cost":0.5,"prompt_tokens":120,"completion_tokens":34}}).to_string();
+    let servidor = ServidorFalso::nuevo(vec![
+        Guion::Completa(respuesta("200 OK", &con_uso)),
+        Guion::Completa(respuesta("200 OK", &ok())),
+    ]);
+    let cliente =
+        ClienteLlmOpenRouter::con_ajustes("clave", "modelo", ajustes(servidor.url.clone()));
+    turno(&cliente).unwrap();
+    assert_eq!(cliente.ultimos_tokens(), (Some(120), Some(34)));
+    // Un turno sin tokens informados no hereda los del anterior ni inventa 0.
+    turno(&cliente).unwrap();
+    assert_eq!(cliente.ultimos_tokens(), (None, None));
+    assert_eq!(servidor.pedidos(), 2);
+}

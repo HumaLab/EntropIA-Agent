@@ -5496,3 +5496,221 @@ fn la_fecha_del_documento_llega_al_verificador_junto_a_la_cita() {
         "{pedidos:?}"
     );
 }
+
+// ── Alcance solo archivo y bibliografía (S8) ─────────────────────────────────
+
+/// Modelo cuyo plan y replanificación traen consultas bibliográficas, como
+/// los 16 de 52 planes de la línea base.
+fn plan_con_bibliografia() -> PlanPropio {
+    PlanPropio {
+        base: modelo(false, false),
+        plan: json!({"queries":["huelga"],"bibliography_queries":["historia sindical","huelgas de 1965"],"retrieval_limit":10}),
+        replan: json!({"queries":["huelga","asamblea"],"bibliography_queries":["historia obrera"],"retrieval_limit":10}),
+    }
+}
+
+/// Filas de `llm_calls` del job con un rol dado.
+fn llamadas_del_rol(state: &std::path::Path, id: &str, rol: &str) -> i64 {
+    rusqlite::Connection::open(state)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM llm_calls WHERE job_id=?1 AND rol=?2",
+            rusqlite::params![id, rol],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn ajustes_bibliograficos(snapshot: &Value) -> Vec<Value> {
+    eventos(snapshot, "plan_adjusted")
+        .into_iter()
+        .filter(|e| e["payload"]["field"] == "bibliography_queries")
+        .map(|e| e["payload"].clone())
+        .collect()
+}
+
+#[test]
+fn con_alcance_corpus_el_plan_queda_sin_bibliografia_y_no_se_consulta() {
+    let path = common::crear_corpus_sintetico();
+    let repo = RepositorioSqlite::abrir(path.to_str().unwrap()).unwrap();
+    let state = path.with_extension("solo-archivo-state.sqlite");
+    let db = EstadoDb::abrir(state.to_str().unwrap()).unwrap();
+    let dir = path.with_extension("solo-archivo-artifacts");
+    let m = plan_con_bibliografia();
+    let s = procesar(
+        &db,
+        &repo,
+        &m,
+        None,
+        &dir,
+        pedido_create(json!({"alcance":"corpus"})),
+    )
+    .unwrap();
+    let id = s["job"]["id"].as_str().unwrap().to_owned();
+    step(&db, &repo, &m, &dir, &id);
+    step(&db, &repo, &m, &dir, &id);
+    let planificado = step(&db, &repo, &m, &dir, &id);
+
+    // El plan que ve el director no trae bibliografía, y el vaciado queda
+    // asentado como cualquier otro ajuste del plan.
+    let plan = artefacto(&planificado, "plan");
+    assert_eq!(plan["bibliography_queries"], json!([]), "{plan}");
+    assert_eq!(plan["queries"], json!(["huelga"]), "{plan}");
+    assert_eq!(
+        ajustes_bibliograficos(&planificado),
+        vec![json!({"field":"bibliography_queries","requested":2,"applied":0})]
+    );
+
+    // La replanificación pasa por el mismo ajuste.
+    let replanificado = answer_round(&db, &repo, &m, &dir, &id);
+    let plan = artefacto(&replanificado, "plan");
+    assert_eq!(plan["bibliography_queries"], json!([]), "{plan}");
+    assert_eq!(plan["queries"], json!(["huelga", "asamblea"]), "{plan}");
+    assert_eq!(
+        ajustes_bibliograficos(&replanificado),
+        vec![
+            json!({"field":"bibliography_queries","requested":2,"applied":0}),
+            json!({"field":"bibliography_queries","requested":1,"applied":0}),
+        ]
+    );
+
+    let out = correr(&db, &repo, &m, &dir, &id);
+    assert_eq!(out["job"]["status"], "done");
+    assert_eq!(out["job"]["close_reason"], "completed");
+    assert!(!artefacto(&out, "report")["markdown"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    // Sin consultas no hay catálogo: cada consulta enviada a Zotero u OpenAlex
+    // deja al menos una fila (obra o error del proveedor).
+    assert_eq!(
+        artefacto(&out, "bibliography"),
+        json!({"catalog":[],"synthesis":"","references":[]})
+    );
+    // Ni el rol de bibliografía: ninguna llamada asentada ni insumo armado.
+    assert_eq!(llamadas_del_rol(&state, &id, "asistente_bibliografia"), 0);
+    assert!(entradas(&out, "asistente_bibliografia").is_empty());
+}
+
+#[test]
+fn con_alcance_ambos_o_sin_alcance_el_plan_conserva_la_bibliografia() {
+    let path = common::crear_corpus_sintetico();
+    let repo = RepositorioSqlite::abrir(path.to_str().unwrap()).unwrap();
+    let m = plan_con_bibliografia();
+    // «ambos» y un pedido sin campo de alcance: el plan conserva las consultas
+    // bibliográficas y no hay ajuste. El paso 5 no se corre acá: con consultas
+    // saldría a Zotero y OpenAlex.
+    for (n, extra) in [
+        json!({"alcance":"ambos","bibliotecas":["user:123"]}),
+        json!({}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let db = EstadoDb::abrir_en_memoria().unwrap();
+        let dir = path.with_extension(format!("con-bibliografia-{n}-artifacts"));
+        let s = procesar(&db, &repo, &m, None, &dir, pedido_create(extra.clone())).unwrap();
+        let id = s["job"]["id"].as_str().unwrap().to_owned();
+        step(&db, &repo, &m, &dir, &id);
+        step(&db, &repo, &m, &dir, &id);
+        let planificado = step(&db, &repo, &m, &dir, &id);
+        let plan = artefacto(&planificado, "plan");
+        assert_eq!(
+            plan["bibliography_queries"],
+            json!(["historia sindical", "huelgas de 1965"]),
+            "{extra}: {plan}"
+        );
+        assert!(ajustes_bibliograficos(&planificado).is_empty(), "{extra}");
+    }
+
+    // Sin campo de alcance y con la lista vacía, el rol de bibliografía se
+    // sigue llamando como siempre.
+    let state = path.with_extension("sin-alcance-state.sqlite");
+    let db = EstadoDb::abrir(state.to_str().unwrap()).unwrap();
+    let dir = path.with_extension("sin-alcance-artifacts");
+    let m = modelo(false, false);
+    let s = procesar(&db, &repo, &m, None, &dir, pedido_create(json!({}))).unwrap();
+    let id = s["job"]["id"].as_str().unwrap().to_owned();
+    let out = correr(&db, &repo, &m, &dir, &id);
+    assert_eq!(out["job"]["status"], "done");
+    assert_eq!(llamadas_del_rol(&state, &id, "asistente_bibliografia"), 1);
+    assert_eq!(
+        artefacto(&out, "bibliography")["synthesis"],
+        "Sin consultas bibliográficas solicitadas"
+    );
+}
+
+// ── Tokens y latencia en llm_calls (S9) ──────────────────────────────────────
+
+/// `Model` con un proveedor que informa el uso de tokens de cada turno.
+struct ConUso(Model);
+impl ClienteLlm for ConUso {
+    fn modelo(&self) -> &str {
+        self.0.modelo()
+    }
+    fn ultimo_costo(&self) -> Option<f64> {
+        self.0.ultimo_costo()
+    }
+    fn ultimos_tokens(&self) -> (Option<i64>, Option<i64>) {
+        (Some(120), Some(34))
+    }
+    fn turno_agente(&self, m: &[Value], t: &[Value]) -> Result<TurnoAgente, String> {
+        self.0.turno_agente(m, t)
+    }
+}
+
+/// `(tokens_input, tokens_output, latencia_ms)` de cada llamada del job.
+fn uso_de_las_llamadas(
+    state: &std::path::Path,
+    id: &str,
+) -> Vec<(Option<i64>, Option<i64>, Option<i64>)> {
+    let conn = rusqlite::Connection::open(state).unwrap();
+    let mut st = conn
+        .prepare("SELECT tokens_input,tokens_output,latencia_ms FROM llm_calls WHERE job_id=?1")
+        .unwrap();
+    let filas = st
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    filas
+}
+
+#[test]
+fn cada_llamada_asienta_los_tokens_informados_y_su_latencia() {
+    let path = common::crear_corpus_sintetico();
+    let repo = RepositorioSqlite::abrir(path.to_str().unwrap()).unwrap();
+    let state = path.with_extension("uso-state.sqlite");
+    let db = EstadoDb::abrir(state.to_str().unwrap()).unwrap();
+    let dir = path.with_extension("uso-artifacts");
+    let m = ConUso(modelo(false, false));
+    let s = create(&db, &repo, &m, &dir);
+    let id = s["job"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(correr(&db, &repo, &m, &dir, &id)["job"]["status"], "done");
+    let filas = uso_de_las_llamadas(&state, &id);
+    assert!(filas.len() >= 5, "{filas:?}");
+    for (entrada, salida, latencia) in filas {
+        assert_eq!((entrada, salida), (Some(120), Some(34)));
+        assert!(latencia.is_some_and(|ms| ms >= 0), "{latencia:?}");
+    }
+}
+
+#[test]
+fn sin_uso_informado_los_tokens_quedan_null_y_la_latencia_se_mide() {
+    let path = common::crear_corpus_sintetico();
+    let repo = RepositorioSqlite::abrir(path.to_str().unwrap()).unwrap();
+    let state = path.with_extension("sin-uso-state.sqlite");
+    let db = EstadoDb::abrir(state.to_str().unwrap()).unwrap();
+    let dir = path.with_extension("sin-uso-artifacts");
+    let m = modelo(false, false);
+    let s = create(&db, &repo, &m, &dir);
+    let id = s["job"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(correr(&db, &repo, &m, &dir, &id)["job"]["status"], "done");
+    let filas = uso_de_las_llamadas(&state, &id);
+    assert!(filas.len() >= 5, "{filas:?}");
+    for (entrada, salida, latencia) in filas {
+        // Nunca un 0 inventado: sin uso informado, NULL.
+        assert_eq!((entrada, salida), (None, None));
+        assert!(latencia.is_some_and(|ms| ms >= 0), "{latencia:?}");
+    }
+}

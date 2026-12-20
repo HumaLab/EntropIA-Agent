@@ -27,6 +27,7 @@ pub struct ClienteLlmOpenRouter {
     /// clave y deja decidir al modelo.
     razonamiento: Option<String>,
     ultimo_costo: std::cell::Cell<Option<f64>>,
+    ultimos_tokens: std::cell::Cell<(Option<i64>, Option<i64>)>,
     reintentos: std::cell::Cell<i64>,
     ultimo_fin: std::cell::RefCell<Option<String>>,
 }
@@ -138,6 +139,7 @@ impl ClienteLlmOpenRouter {
             razonamiento: (parametros.razonamiento != "model")
                 .then(|| parametros.razonamiento.clone()),
             ultimo_costo: std::cell::Cell::new(None),
+            ultimos_tokens: std::cell::Cell::new((None, None)),
             reintentos: std::cell::Cell::new(0),
             ultimo_fin: std::cell::RefCell::new(None),
         }
@@ -157,6 +159,7 @@ impl ClienteLlmOpenRouter {
         herramientas: &[Value],
     ) -> Result<TurnoAgente, String> {
         self.ultimo_costo.set(None);
+        self.ultimos_tokens.set((None, None));
         self.reintentos.set(0);
         self.ultimo_fin.replace(None);
         let mut request = json!({
@@ -286,6 +289,10 @@ impl ClienteLlmOpenRouter {
                 .as_f64()
                 .filter(|v| v.is_finite() && *v >= 0.0),
         );
+        // Sin `usage` informado quedan en None: nunca un 0 inventado.
+        let tokens = |clave: &str| parsed["usage"][clave].as_i64().filter(|v| *v >= 0);
+        self.ultimos_tokens
+            .set((tokens("prompt_tokens"), tokens("completion_tokens")));
 
         self.ultimo_fin.replace(
             parsed["choices"][0]["finish_reason"]
@@ -440,6 +447,12 @@ pub trait ClienteLlm {
         None
     }
 
+    /// Tokens de entrada y de salida que el proveedor informó para el último
+    /// turno; None no significa cero.
+    fn ultimos_tokens(&self) -> (Option<i64>, Option<i64>) {
+        (None, None)
+    }
+
     /// Reintentos de red consumidos por la última llamada; 0 si no hubo.
     fn ultimo_reintentos(&self) -> i64 {
         0
@@ -471,6 +484,10 @@ impl ClienteLlm for ClienteLlmOpenRouter {
 
     fn ultimo_costo(&self) -> Option<f64> {
         self.ultimo_costo.get()
+    }
+
+    fn ultimos_tokens(&self) -> (Option<i64>, Option<i64>) {
+        self.ultimos_tokens.get()
     }
 
     fn ultimo_reintentos(&self) -> i64 {
