@@ -1400,7 +1400,7 @@ impl Engine<'_> {
             1 => {
                 let o: Design = self.call(
                     id, "investigador_principal",
-                    "{hypothesis:string,scope:string,closing_criteria:string[]}; diseñar investigación, nunca chunks crudos. memory son hallazgos de investigaciones previas de este proyecto: contexto de trabajo, NUNCA evidencia. Ninguna afirmación del informe puede apoyarse en ellos; sirven para no repetir lo hecho y para situar la pregunta.",
+                    "{hypothesis:string,scope:string,closing_criteria:string[]}; diseñar investigación, nunca chunks crudos. memory son hallazgos de investigaciones previas de este proyecto: contexto de trabajo, NUNCA evidencia. Ninguna afirmación del informe puede apoyarse en ellos; sirven para no repetir lo hecho y para situar la pregunta. El diseño lo lee el investigador: nombrá las colecciones por su name de coverage, nunca por su id, y no menciones nombres de campos de esta entrada (memory, coverage, prospection, request).",
                     json!({"request":request,"coverage":self.current(id,"coverage")?,"prospection":self.current(id,"prospection")?,"memory":self.memoria_previa(id)?}),
                 )?;
                 let o = if validate_design(&o).is_ok() {
