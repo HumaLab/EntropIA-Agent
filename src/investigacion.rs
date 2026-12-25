@@ -90,14 +90,27 @@ struct Workflow {
     /// resuelve al perfil general.
     #[serde(default)]
     modalidad: Option<String>,
-    /// Alcance de la evidencia. Ausente en jobs anteriores al alcance
-    /// bibliográfico: son de corpus.
-    #[serde(default)]
-    alcance: Alcance,
+    /// Alcance de la evidencia tal como lo declaró el pedido. Ausente en jobs
+    /// anteriores al alcance bibliográfico y en pedidos sin el campo: se
+    /// recuperan como corpus (ver [`Workflow::alcance`]), pero solo un
+    /// `corpus` declarado vacía la bibliografía del plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alcance: Option<Alcance>,
     /// Bibliotecas cubiertas por el job, congeladas al crearlo. Solo se usan
     /// cuando el alcance las incluye.
     #[serde(default)]
     bibliotecas: Vec<String>,
+}
+impl Workflow {
+    /// Alcance efectivo de la recuperación: sin declarar vale como corpus.
+    fn alcance(&self) -> Alcance {
+        self.alcance.unwrap_or_default()
+    }
+
+    /// Investigación declarada solo de archivo: el plan no lleva bibliografía.
+    fn solo_archivo(&self) -> bool {
+        self.alcance == Some(Alcance::Corpus)
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Prospection {
@@ -687,18 +700,20 @@ impl Engine<'_> {
             None => perfiles::por_defecto(),
         };
         // Alcance de la evidencia: corpus, biblioteca externa o ambos. Ausente
-        // → corpus, el comportamiento de siempre.
-        let alcance = match r
+        // → corpus, el comportamiento de siempre; el workflow conserva si fue
+        // declarado.
+        let declarado = match r
             .get("alcance")
             .and_then(|a| a.as_str())
             .map(str::trim)
             .filter(|a| !a.is_empty())
         {
-            Some(a) => Alcance::desde_str(a).ok_or_else(|| {
+            Some(a) => Some(Alcance::desde_str(a).ok_or_else(|| {
                 format!("Alcance desconocido «{a}»; disponibles: corpus, biblioteca, ambos")
-            })?,
-            None => Alcance::Corpus,
+            })?),
+            None => None,
         };
+        let alcance = declarado.unwrap_or_default();
         // Bibliotecas cubiertas por el job: nombres propios no vacíos y únicos
         // («user:123»), congelados en el workflow y en los artefactos.
         let mut bibliotecas: Vec<String> = Vec::new();
@@ -802,7 +817,7 @@ impl Engine<'_> {
                     collections: ids,
                     model: modelo.clone(),
                     modalidad: Some(perfil.id.into()),
-                    alcance,
+                    alcance: declarado,
                     bibliotecas: bibliotecas.clone(),
                 },
             )?;
@@ -1055,7 +1070,10 @@ impl Engine<'_> {
     }
 
     /// Cierra el registro, acumula el costo reportado por el proveedor y
-    /// asienta los reintentos de red que consumió la llamada.
+    /// asienta los reintentos de red que consumió la llamada, su latencia
+    /// medida y los tokens que informó el proveedor. Se llama justo después
+    /// del turno: los tokens son los del último turno del cliente, y sin uso
+    /// informado quedan NULL.
     fn cerrar_llamada(
         &self,
         id: &str,
@@ -1063,13 +1081,15 @@ impl Engine<'_> {
         error: Option<&String>,
         cost: Option<f64>,
         reintentos: i64,
+        latencia_ms: i64,
     ) -> Result<(), String> {
+        let (tokens_input, tokens_output) = self.llm.ultimos_tokens();
         self.transaction(|| {
             self.db
                 .conn()
                 .execute(
-                    "UPDATE llm_calls SET error=?1,costo=?2,reintentos=?3 WHERE id=?4",
-                    params![error, cost, reintentos, call],
+                    "UPDATE llm_calls SET error=?1,costo=?2,reintentos=?3,tokens_input=?4,tokens_output=?5,latencia_ms=?6 WHERE id=?7",
+                    params![error, cost, reintentos, tokens_input, tokens_output, latencia_ms, call],
                 )
                 .map_err(err)?;
             if let Some(cost) = cost {
@@ -1160,6 +1180,7 @@ impl Engine<'_> {
             self.artifact(id, &format!("input_{role}"), &input, false)?;
             Ok(())
         })?;
+        let inicio = std::time::Instant::now();
         let response = self.llm.turno_agente(
             &[
                 json!({"role":"system","content":format!("{TRUST}\nRol: {role}. Contrato: {contract}")}),
@@ -1167,6 +1188,7 @@ impl Engine<'_> {
             ],
             &[],
         );
+        let latencia = milisegundos_desde(inicio);
         let cost = self.llm.ultimo_costo();
         let reintentos = self.llm.ultimo_reintentos();
         // El `finish_reason` es de este turno: se lee antes de la reparación,
@@ -1187,7 +1209,14 @@ impl Engine<'_> {
         // más y el presupuesto la tiene que ver con esta ya saldada, no con un
         // costo todavía desconocido. El error que asienta es el de transporte:
         // una salida que no cumple el contrato no es un error de la llamada.
-        self.cerrar_llamada(id, &call, response.as_ref().err(), cost, reintentos)?;
+        self.cerrar_llamada(
+            id,
+            &call,
+            response.as_ref().err(),
+            cost,
+            reintentos,
+            latencia,
+        )?;
         match response {
             Ok(TurnoAgente::Texto(s)) => {
                 let tope = self.llm.max_tokens_salida();
@@ -1270,6 +1299,7 @@ impl Engine<'_> {
             return Ok(None);
         }
         let call = self.registrar_llamada(id, role)?;
+        let inicio = std::time::Instant::now();
         let response = self.llm.turno_agente(
             &[
                 json!({"role":"system","content":format!("{TRUST}\nRol: {role}. Contrato: {contract}")}),
@@ -1278,6 +1308,7 @@ impl Engine<'_> {
             ],
             &[],
         );
+        let latencia = milisegundos_desde(inicio);
         let cost = self.llm.ultimo_costo();
         let reintentos = self.llm.ultimo_reintentos();
         let breve = match response {
@@ -1287,7 +1318,7 @@ impl Engine<'_> {
         let error = breve
             .is_none()
             .then(|| format!("el reintento breve de {role} tampoco cumplió el contrato"));
-        self.cerrar_llamada(id, &call, error.as_ref(), cost, reintentos)?;
+        self.cerrar_llamada(id, &call, error.as_ref(), cost, reintentos, latencia)?;
         Ok(breve)
     }
 
@@ -1312,6 +1343,7 @@ impl Engine<'_> {
             return Ok(None);
         }
         let call = self.registrar_llamada(id, role)?;
+        let inicio = std::time::Instant::now();
         let response = self.llm.turno_agente(
             &[
                 json!({"role":"system","content":format!("{TRUST}\nRol: {role}. Contrato: {contract}")}),
@@ -1321,6 +1353,7 @@ impl Engine<'_> {
             ],
             &[],
         );
+        let latencia = milisegundos_desde(inicio);
         let cost = self.llm.ultimo_costo();
         let reintentos = self.llm.ultimo_reintentos();
         let reparada = match response {
@@ -1330,7 +1363,7 @@ impl Engine<'_> {
         let error = reparada
             .is_none()
             .then(|| format!("la reparación de {role} tampoco cumplió el contrato"));
-        self.cerrar_llamada(id, &call, error.as_ref(), cost, reintentos)?;
+        self.cerrar_llamada(id, &call, error.as_ref(), cost, reintentos, latencia)?;
         Ok(reparada)
     }
 
@@ -1367,7 +1400,7 @@ impl Engine<'_> {
             1 => {
                 let o: Design = self.call(
                     id, "investigador_principal",
-                    "{hypothesis:string,scope:string,closing_criteria:string[]}; diseñar investigación, nunca chunks crudos. memory son hallazgos de investigaciones previas de este proyecto: contexto de trabajo, NUNCA evidencia. Ninguna afirmación del informe puede apoyarse en ellos; sirven para no repetir lo hecho y para situar la pregunta.",
+                    "{hypothesis:string,scope:string,closing_criteria:string[]}; diseñar investigación, nunca chunks crudos. memory son hallazgos de investigaciones previas de este proyecto: contexto de trabajo, NUNCA evidencia. Ninguna afirmación del informe puede apoyarse en ellos; sirven para no repetir lo hecho y para situar la pregunta. El diseño lo lee el investigador: nombrá las colecciones por su name de coverage, nunca por su id, y no menciones nombres de campos de esta entrada (memory, coverage, prospection, request).",
                     json!({"request":request,"coverage":self.current(id,"coverage")?,"prospection":self.current(id,"prospection")?,"memory":self.memoria_previa(id)?}),
                 )?;
                 let o = if validate_design(&o).is_ok() {
@@ -1393,7 +1426,7 @@ impl Engine<'_> {
                     &format!("{{queries:string[],bibliography_queries:string[],retrieval_limit:integer}}; entre 1 y {max_consultas} consultas, ordenadas de mayor a menor prioridad, límite 1..{profundidad}; bibliografía puede quedar vacía si no corresponde. {}", perfil.hint_consultas),
                     self.current(id, "design")?,
                 )?;
-                let o = self.ajustar_plan(id, o, max_consultas, profundidad)?;
+                let o = self.ajustar_plan(id, o, max_consultas, profundidad, w.solo_archivo())?;
                 let o = if validate_plan(&o, max_consultas, profundidad).is_ok() {
                     o
                 } else {
@@ -1419,6 +1452,20 @@ impl Engine<'_> {
                 Some(output) => ("archive", output, None),
                 None => return Ok(()),
             },
+            // Solo archivo y sin consultas bibliográficas: no hay catálogo que
+            // pedir ni que sintetizar, así que no se llama a Zotero, a OpenAlex
+            // ni al rol. El artefacto queda con la forma de siempre, vacío.
+            5 if w.solo_archivo()
+                && decode::<Plan>(self.current(id, "plan")?)?
+                    .bibliography_queries
+                    .is_empty() =>
+            {
+                (
+                    "bibliography",
+                    json!({"catalog":[],"synthesis":"","references":[]}),
+                    None,
+                )
+            }
             5 => {
                 let p: Plan = decode(self.current(id, "plan")?)?;
                 let hits = self.bibliography(&p)?;
@@ -1715,15 +1762,26 @@ impl Engine<'_> {
     /// plan: las consultas se conservan y el ajuste queda registrado. Pedir más
     /// consultas que el tope tampoco: el prompt las pide de mayor a menor
     /// prioridad, así que se conservan las primeras y se descartan las menos
-    /// importantes. Ninguno de los dos ajustes es una degradación, por eso van
-    /// en un evento propio y no en `role_warning`.
+    /// importantes. En una investigación declarada solo de archivo, las
+    /// consultas bibliográficas se vacían: el plan que aprueba el director es
+    /// el que se ejecuta. Ninguno de los ajustes es una degradación, por eso
+    /// van en un evento propio y no en `role_warning`.
     fn ajustar_plan(
         &self,
         id: &str,
         mut plan: Plan,
         max_consultas: usize,
         rerank_depth: usize,
+        solo_archivo: bool,
     ) -> Result<Plan, String> {
+        if solo_archivo && !plan.bibliography_queries.is_empty() {
+            self.event(
+                id,
+                "plan_adjusted",
+                json!({"field":"bibliography_queries","requested":plan.bibliography_queries.len(),"applied":0}),
+            )?;
+            plan.bibliography_queries.clear();
+        }
         if plan.queries.len() > max_consultas {
             self.event(
                 id,
@@ -1760,21 +1818,21 @@ impl Engine<'_> {
         let mut seen = HashSet::new();
         for query in &p.queries {
             // Pierna del corpus, solo si el alcance la incluye.
-            let (corpus, llamadas, revision) = if w.alcance == Alcance::Biblioteca {
+            let (corpus, llamadas, revision) = if w.alcance() == Alcance::Biblioteca {
                 (Vec::new(), LlamadasRecuperacion::default(), None)
             } else {
                 self.retrieve_corpus(id, w, p, query, parametros)?
             };
             // Pierna bibliográfica, solo si el alcance la incluye. Sin fuente
             // la pérdida se declara y el job sigue.
-            let bibliografico = if w.alcance == Alcance::Corpus {
+            let bibliografico = if w.alcance() == Alcance::Corpus {
                 Vec::new()
             } else {
                 self.retrieve_bibliografico(id, query, p.retrieval_limit)?
             };
             // Las llamadas de recuperación se informan y no se descuentan del
             // presupuesto de llamadas al modelo: este evento es su registro.
-            self.event(id,"query",json!({"query":query,"scope":w.alcance.as_str(),"retrieved":corpus.len()+bibliografico.len(),"limit":p.retrieval_limit,"pipeline":if self.rec.is_some() {"hibrida"} else {"lexica"},"calls":{"embeddings":llamadas.embeddings,"rerank":llamadas.rerank},"corpus_revision":revision}))?;
+            self.event(id,"query",json!({"query":query,"scope":w.alcance().as_str(),"retrieved":corpus.len()+bibliografico.len(),"limit":p.retrieval_limit,"pipeline":if self.rec.is_some() {"hibrida"} else {"lexica"},"calls":{"embeddings":llamadas.embeddings,"rerank":llamadas.rerank},"corpus_revision":revision}))?;
             // Intercalado por rango: el mejor del corpus, el mejor de la
             // biblioteca, y así sucesivamente. El dedup y el techo son los de
             // siempre.
@@ -2088,7 +2146,8 @@ impl Engine<'_> {
             &format!("{{queries:string[],bibliography_queries:string[],retrieval_limit:integer}}; replanificá con las respuestas del investigador, con las mismas reglas: entre 1 y {max_consultas} consultas, ordenadas de mayor a menor prioridad, y límite 1..{profundidad}. Una pregunta sin responder no se completa con supuestos. {}", perfil.hint_consultas),
             json!({"design":self.current(id,"design")?,"plan":previous_value,"clarification":round,"profile":{"id":perfil.id,"name":perfil.nombre}}),
         )?;
-        let replanned = self.ajustar_plan(id, replanned, max_consultas, profundidad)?;
+        let replanned =
+            self.ajustar_plan(id, replanned, max_consultas, profundidad, w.solo_archivo())?;
         let revised = if validate_plan(&replanned, max_consultas, profundidad).is_ok() {
             replanned
         } else {
@@ -2750,15 +2809,17 @@ impl Engine<'_> {
                         self.artifact(id,"input_asistente_validador",&json!({"claim":claim.text,"quotes":claim.quotes,"modo":format!("{modo:?}")}),false)?;
                         Ok(())
                     })?;
+                    let inicio = std::time::Instant::now();
                     let r = Verificador::nuevo(self.llm).verificar_con_aviso(
                         &claim.text,
                         &lote,
                         modo,
                         Some(&cobertura),
                     );
+                    let latencia = milisegundos_desde(inicio);
                     let costo = self.llm.ultimo_costo();
                     let reintentos = self.llm.ultimo_reintentos();
-                    self.cerrar_llamada(id, &call, r.as_ref().err(), costo, reintentos)?;
+                    self.cerrar_llamada(id, &call, r.as_ref().err(), costo, reintentos, latencia)?;
                     let (resultado, aviso_llm) = r?;
                     aviso = aviso_llm;
                     resultado
@@ -3156,6 +3217,11 @@ fn validate_design(d: &Design) -> Result<(), String> {
         Ok(())
     }
 }
+/// Latencia de pared de una llamada al modelo, reintentos de red incluidos.
+fn milisegundos_desde(inicio: std::time::Instant) -> i64 {
+    i64::try_from(inicio.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
 /// Valida un plan contra el tope de consultas del perfil del job y el techo de
 /// recuperación congelado en sus parámetros.
 fn validate_plan(p: &Plan, max_consultas: usize, rerank_depth: usize) -> Result<(), String> {
